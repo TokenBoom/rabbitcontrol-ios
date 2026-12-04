@@ -3,18 +3,33 @@ import SwiftUI
 struct SettingsView: View {
     @State private var prefs = PrefsStore.shared
     @State private var input = InteractionPrefs.shared
+    @State private var debugStore = DebugLogStore.shared
+    @State private var logBytes: UInt64 = DebugLogStore.totalLogBytes()
     private var proxyStore: ProxyConfigStore { .shared }
+
+    private var debugLogBinding: Binding<Bool> {
+        Binding(
+            get: { debugStore.isEnabled },
+            set: { newValue in
+                debugStore.setEnabled(newValue)
+                logBytes = DebugLogStore.totalLogBytes()
+            }
+        )
+    }
 
     var body: some View {
         Form {
             Section {
                 Picker("画质档位", selection: $prefs.qualityPreset) {
-                    ForEach(PrefsStore.QualityPreset.allCases) { Text($0.rawValue).tag($0) }
+                    ForEach(PrefsStore.QualityPreset.allCases) { Text($0.pickerLabel).tag($0) }
                 }.accessibilityIdentifier("settings.qualityPreset")
                 if prefs.qualityPreset == .custom {
                     Stepper("码率：\(Double(prefs.customBitrateBps) / 1_000_000, specifier: "%.1f") Mbps",
-                            value: $prefs.customBitrateBps, in: 500_000...150_000_000, step: 1_000_000)
+                            value: $prefs.customBitrateBps, in: 1_000_000...150_000_000, step: 1_000_000)
                     Stepper("帧率：\(prefs.customFps) fps", value: $prefs.customFps, in: 15...120, step: 15)
+                } else if prefs.qualityPreset == .auto {
+                    LabeledContent("码率", value: "10–36 Mbps 自适应")
+                    LabeledContent("帧率", value: "\(prefs.effectiveFps) fps")
                 } else {
                     LabeledContent("码率", value: "\(prefs.effectiveBitrateBps / 1_000_000) Mbps")
                     LabeledContent("帧率", value: "\(prefs.effectiveFps) fps")
@@ -49,7 +64,7 @@ struct SettingsView: View {
                 }
                 .accessibilityIdentifier("settings.proxy")
             } header: { Text("网络与路由") } footer: {
-                Text("「自动路由」按局域网 → P2P 打洞 → mTLS 中继智能连接；启用代理时需使用「自动路由」或「强制 TCP 中继」。")
+                Text("「自动路由」按局域网 → UDP P2P → TCP P2P → mTLS 中继四阶智能连接；启用代理时需使用「自动路由」或「强制 TCP 中继」。")
             }
 
             Section {
@@ -94,9 +109,144 @@ struct SettingsView: View {
                 }
                 .accessibilityIdentifier("settings.appLock")
             } header: { Text("安全与隐私") }
+
+            Section {
+                Toggle("调试日志输出（1 秒帧级对账）", isOn: debugLogBinding)
+                    .accessibilityIdentifier("settings.debugLog")
+
+                NavigationLink {
+                    DebugLogViewerView()
+                } label: {
+                    LabeledContent("查看与导出调试日志", value: DebugLogStore.formattedByteSize(logBytes))
+                }
+                .accessibilityIdentifier("settings.debugLogViewer")
+            } header: {
+                Text("诊断与日志")
+            } footer: {
+                if debugStore.requiresRelaunchToFullyStopCoreLogger {
+                    Text("已关闭调试日志偏好；本次启动已激活的底层内核采样将在下次打开应用后完全停止。日志文件保存在「文件」App → RabbitControl → logs 目录。")
+                } else {
+                    Text("开启后按 1 秒周期记录网络打洞（Route C P2P）、码率调控与解码帧率对账日志（debug-client.log，单文件上限 16 MB 自动轮转），关闭时零写入开销。也可直接在系统「文件」App → RabbitControl → logs 目录访问。")
+                }
+            }
         }
         .navigationTitle("远控默认设置")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            logBytes = DebugLogStore.totalLogBytes()
+        }
+    }
+}
+
+/// 控制端调试日志实时查看、复制、分享导出与清理页面。
+struct DebugLogViewerView: View {
+    @State private var debugStore = DebugLogStore.shared
+    @State private var tailText = ""
+    @State private var totalBytes: UInt64 = 0
+    @State private var logURLs: [URL] = []
+    @State private var confirmClear = false
+
+    private var debugLogBinding: Binding<Bool> {
+        Binding(
+            get: { debugStore.isEnabled },
+            set: { newValue in
+                debugStore.setEnabled(newValue)
+                Task { await refreshSnapshot() }
+            }
+        )
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("调试日志输出（1 秒帧级对账）", isOn: debugLogBinding)
+                    .accessibilityIdentifier("debugLog.toggle")
+
+                LabeledContent("日志文件大小", value: DebugLogStore.formattedByteSize(totalBytes))
+                    .font(.subheadline.monospacedDigit())
+
+                LabeledContent("存储位置", value: "文件 App / RabbitControl / logs")
+                    .font(.footnote)
+            } footer: {
+                Text("主日志文件名为 debug-client.log（超出 16 MB 自动轮转为 debug-client.log.1）。")
+            }
+
+            if !logURLs.isEmpty {
+                Section("导出与管理") {
+                    if let primaryURL = logURLs.first {
+                        ShareLink(item: primaryURL) {
+                            Label("分享导出 debug-client.log", rabbitIcon: .download)
+                        }
+                        .accessibilityIdentifier("debugLog.share")
+                    }
+
+                    Button {
+                        UIPasteboard.general.string = tailText
+                        ToastCenter.shared.show("已复制最近调试日志")
+                    } label: {
+                        Label("复制最近日志内容", rabbitIcon: .clipboard)
+                    }
+                    .disabled(tailText.isEmpty)
+                    .accessibilityIdentifier("debugLog.copy")
+
+                    Button(role: .destructive) {
+                        confirmClear = true
+                    } label: {
+                        Label("清空本地调试日志", rabbitIcon: .trash)
+                    }
+                    .accessibilityIdentifier("debugLog.clear")
+                }
+            }
+
+            Section {
+                if tailText.isEmpty {
+                    Text(debugStore.isEnabled ? "已开启日志记录，建立远控连接后将在此实时刷新 1 秒对账日志…" : "当前暂无调试日志。开启上方开关并连接远端设备后自动记录。")
+                        .font(.footnote)
+                        .foregroundStyle(RCColor.textSecondary)
+                        .padding(.vertical, 8)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        Text(tailText)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(RCColor.textPrimary)
+                            .textSelection(.enabled)
+                            .padding(.vertical, 4)
+                    }
+                }
+            } header: {
+                Text("最新日志预览（实时刷新）")
+            }
+        }
+        .navigationTitle("调试日志")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("清空全部本地调试日志？", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("清空日志", role: .destructive) {
+                DebugLogStore.clearLogs()
+                tailText = ""
+                totalBytes = 0
+                logURLs = []
+                ToastCenter.shared.show("已清空调试日志")
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .task {
+            while !Task.isCancelled {
+                await refreshSnapshot()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    private func refreshSnapshot() async {
+        let snapshot = await Task.detached(priority: .utility) {
+            let bytes = DebugLogStore.totalLogBytes()
+            let urls = DebugLogStore.existingLogFileURLs()
+            let tail = DebugLogStore.readTailText(maxBytes: 32 * 1024)
+            return (bytes, urls, tail)
+        }.value
+        totalBytes = snapshot.0
+        logURLs = snapshot.1
+        tailText = snapshot.2
     }
 }
 

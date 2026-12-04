@@ -181,9 +181,24 @@ struct SessionControlHub: View {
 
                 if showFingerprintDetail {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("安全盾连接摘要")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(RCColor.textPrimary)
+                        HStack(spacing: 6) {
+                            Text("安全盾连接摘要")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(RCColor.textPrimary)
+                            if let transportBadge = SessionService.formatTransportBadge(session.activeTransport, forSecurityShield: true) {
+                                let isDirect = SessionService.isDirectTransport(session.activeTransport)
+                                Text(transportBadge)
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(isDirect ? RCColor.online : RCColor.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(
+                                        (isDirect ? RCColor.online : RCColor.accent).opacity(0.14),
+                                        in: Capsule()
+                                    )
+                            }
+                            Spacer(minLength: 0)
+                        }
                         if let fp = session.peerCertFingerprint, !fp.isEmpty {
                             HStack(alignment: .top, spacing: 6) {
                                 Text("对端证书指纹 (SHA-256)：\(fp)")
@@ -561,10 +576,10 @@ struct SessionControlHub: View {
 
             if !effectiveWatchOnly {
                 Picker("画质档位", selection: $prefs.qualityPreset) {
-                    ForEach(PrefsStore.QualityPreset.allCases) { Text($0.rawValue).tag($0) }
+                    ForEach(PrefsStore.QualityPreset.allCases) { Text($0.pickerLabel).tag($0) }
                 }
-                .onChange(of: prefs.qualityPreset) {
-                    if canControl { session.setBitrate(prefs.effectiveBitrateBps) }
+                .onChange(of: prefs.qualityPreset) { _, newPreset in
+                    if canControl { session.applyQualityPreset(newPreset) }
                 }
                 .disabled(!canControl)
             }
@@ -725,6 +740,23 @@ struct SessionControlHub: View {
                 }
                 .disabled(!canControl)
             }
+
+            Toggle(
+                isOn: Binding(
+                    get: { DebugLogStore.shared.isEnabled },
+                    set: { DebugLogStore.shared.setEnabled($0) }
+                )
+            ) {
+                Label("调试日志输出（1 秒帧级对账）", rabbitIcon: .file)
+            }
+            .accessibilityIdentifier("hub.debugLog")
+
+            NavigationLink {
+                DebugLogViewerView()
+            } label: {
+                Label("查看与导出调试日志", rabbitIcon: .download)
+            }
+            .accessibilityIdentifier("hub.debugLogViewer")
         }
     }
 
@@ -802,10 +834,11 @@ struct SessionControlHub: View {
     private func resolutionMenu(display: SessionService.DisplayConfig) -> some View {
         let presets: [SessionService.DisplayConfig.Preset] = {
             if display.width > 0, display.height > 0,
-               !display.presets.contains(where: { $0.width == display.width && $0.height == display.height }) {
+               !display.presets.contains(where: { display.matchesPreset($0) }) {
                 let current = SessionService.DisplayConfig.Preset(
                     width: display.width, height: display.height,
-                    label: "\(display.width) × \(display.height)（当前）"
+                    label: "\(display.resolutionSummary)（当前）",
+                    isHidpi: display.displayHidpi
                 )
                 return [current] + display.presets
             }
@@ -816,7 +849,7 @@ struct SessionControlHub: View {
                 Button {
                     session.setStream(width: preset.width, height: preset.height)
                 } label: {
-                    if preset.width == display.width && preset.height == display.height {
+                    if display.matchesPreset(preset) {
                         Label(preset.label, rabbitIcon: .checkmark)
                     } else {
                         Text(preset.label)
@@ -824,7 +857,7 @@ struct SessionControlHub: View {
                 }
             }
         } label: {
-            Label("分辨率：\(display.width) × \(display.height)", rabbitIcon: .display)
+            Label("分辨率：\(display.resolutionSummary)", rabbitIcon: .display)
         }
     }
 

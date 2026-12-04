@@ -248,6 +248,7 @@ struct AboutDiagnosticsSheet: View {
         lines.append("Connection Mode: \(PrefsStore.shared.connectionMode.rawValue)")
         lines.append("Proxy: \(ProxyConfigStore.shared.config.summaryText)")
         lines.append("AV1 HW Decode: \(VideoCodec.isHardwareAV1DecodeSupported)")
+        lines.append("Debug Log: \(PrefsStore.shared.debugLogEnabled ? "enabled" : "disabled")")
         return lines.joined(separator: "\n")
     }
 
@@ -298,6 +299,7 @@ struct AboutDiagnosticsSheet: View {
                     LabeledContent("VideoToolbox AV1 硬解", value: VideoCodec.isHardwareAV1DecodeSupported ? "支持" : "当前机型不支持（自动降级）")
                     LabeledContent("默认路由模式", value: PrefsStore.shared.connectionMode.shortLabel)
                     LabeledContent("出站网络代理", value: ProxyConfigStore.shared.config.summaryText)
+                    LabeledContent("调试日志输出", value: PrefsStore.shared.debugLogEnabled ? "已开启" : "未开启")
                 }
 
                 Section {

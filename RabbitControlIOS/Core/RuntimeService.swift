@@ -298,15 +298,33 @@ final class RuntimeService {
             )
         }
         let prefs = PrefsStore.shared
+        let interaction = InteractionPrefs.shared
         let effectiveMode = connectionMode ?? prefs.connectionMode
         try validateProxyAndConnectionMode(effectiveMode)
+        if effectiveMode != .auto && !RCSupportsRuntimeConnectionMode() {
+            throw AuthService.AuthError.structured(RCUiError(
+                code: RCErrorCodes.validationInvalidConfig,
+                title: "当前内核不支持指定连接模式",
+                message: "请更新 RabbitControl 后再使用「\(effectiveMode.shortLabel)」。",
+                suggestion: "",
+                severity: .error,
+                presentation: .toast,
+                action: .none,
+                retryable: false
+            ))
+        }
 
         var dict: [String: Any] = [
             "target_id": targetID,
             "watch_only": watchOnly,
-            // 不硬编码低分辨率，交由被控端按自身当前屏幕协商
+            // 显式传 0×0 交由被控端按当前原生/HiDPI 物理屏幕协商（避免 FFI 缺省回退 1920×1080）
+            "width": 0,
+            "height": 0,
             "fps": prefs.effectiveFps,
             "bitrate_bps": prefs.effectiveBitrateBps,
+            "prefer_hardware_decode": true,
+            "clipboard_enabled": !watchOnly && interaction.clipboardEnabledDefault,
+            "audio_enabled": !toolsOnly && interaction.audioEnabledDefault,
             "connection_mode": effectiveMode.rawValue,
             "force_relay": effectiveMode == .tcpRelay,
             "tools_only": toolsOnly,
@@ -352,6 +370,67 @@ final class RuntimeService {
             return false
         }
         return true
+    }
+
+    /// 判断网卡及地址是否应纳入本机出向路由指纹（覆盖 Wi-Fi/有线、蜂窝 `pdp_ip` 及 VPN/Fake-IP `utun`/`ipsec`/`ppp` 隧道切换）。
+    nonisolated static func isMonitoredRouteInterface(name: String, address: String) -> Bool {
+        let prefixes = ["en", "bridge", "pdp_ip", "utun", "ipsec", "ppp"]
+        guard prefixes.contains(where: { name.hasPrefix($0) }) else { return false }
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("127."),
+              !trimmed.hasPrefix("169.254."),
+              !trimmed.lowercased().hasPrefix("fe80:"),
+              trimmed != "0.0.0.0",
+              trimmed != "::",
+              trimmed != "::1" else {
+            return false
+        }
+        return true
+    }
+
+    /// 采集本机活跃网络与隧道接口指纹（排序稳定），供 `NetworkMonitorService` 识别 Wi-Fi/蜂窝及 VPN/Fake-IP TUN 切网。
+    nonisolated static func activeRouteInterfaceFingerprint() -> [String] {
+        var firstAddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&firstAddr) == 0, let head = firstAddr else { return [] }
+        defer { freeifaddrs(head) }
+
+        var entries: Set<String> = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = head
+        while let entry = cursor?.pointee {
+            defer { cursor = entry.ifa_next }
+            let flags = Int32(entry.ifa_flags)
+            guard (flags & IFF_UP) != 0,
+                  (flags & IFF_LOOPBACK) == 0,
+                  let addr = entry.ifa_addr else {
+                continue
+            }
+            let family = Int32(addr.pointee.sa_family)
+            guard family == AF_INET || family == AF_INET6 else { continue }
+            let name = String(cString: entry.ifa_name)
+            var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(
+                addr,
+                socklen_t(addr.pointee.sa_len),
+                &hostBuffer,
+                socklen_t(hostBuffer.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            ) == 0 else {
+                continue
+            }
+            let rawIP = String(
+                decoding: hostBuffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
+                as: UTF8.self
+            )
+            // 去除 IPv6 scope 后缀（如 %en0）
+            let cleanIP = rawIP.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawIP
+            if isMonitoredRouteInterface(name: name, address: cleanIP) {
+                entries.insert("\(name)=\(cleanIP)")
+            }
+        }
+        return entries.sorted()
     }
 
     nonisolated static func localLANIPv4Addresses() -> [String] {

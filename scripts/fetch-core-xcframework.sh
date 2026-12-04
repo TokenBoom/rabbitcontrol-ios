@@ -12,6 +12,7 @@
 # 环境变量:
 #   RC_CORE_REPO    目标 GitHub 仓库（默认 TokenBoom/rabbitcontrol-core）
 #   RC_CORE_TAG     Release 标签（默认 latest，自动取最新正式 Release；也可传如 v0.2.2）
+#   RC_CORE_ARCHIVE 本地构建的 xcframework.tar.gz，也可用 git config --local rabbitcontrol.coreArchive 设置
 #   GH_TOKEN / GITHUB_TOKEN  可选令牌（公开仓库无需配置，CI 中传入可避免限流）
 set -euo pipefail
 
@@ -36,6 +37,10 @@ IOS_REPO="$(cd "$(dirname "$0")/.." && pwd)"
 VENDOR_DIR="$IOS_REPO/Vendor"
 XCF_DIR="$VENDOR_DIR/RabbitControlCore.xcframework"
 STAMP_FILE="$XCF_DIR/.release-sha256"
+LOCAL_ARCHIVE="${RC_CORE_ARCHIVE:-}"
+if [[ -z "$LOCAL_ARCHIVE" && -z "${RC_CORE_TAG:-}" && -z "${RC_CORE_REPO:-}" ]]; then
+    LOCAL_ARCHIVE="$(git -C "$IOS_REPO" config --local --path --get rabbitcontrol.coreArchive || true)"
+fi
 
 CORE_REPO="${RC_CORE_REPO:-TokenBoom/rabbitcontrol-core}"
 CORE_TAG="${RC_CORE_TAG:-latest}"
@@ -58,15 +63,26 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-curl -fsSL --retry 3 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o "$TMP_DIR/$CHECKSUM_NAME" "${BASE_URL}/${CHECKSUM_NAME}"
-EXPECTED_SHA="$(awk 'NR==1 {print tolower($1)}' "$TMP_DIR/$CHECKSUM_NAME")"
+ARCHIVE_PATH="$TMP_DIR/$ARCHIVE_NAME"
+if [[ -n "$LOCAL_ARCHIVE" ]]; then
+    if [[ ! -f "$LOCAL_ARCHIVE" ]]; then
+        echo "error: 找不到本地内核归档: $LOCAL_ARCHIVE" >&2
+        exit 1
+    fi
+    ARCHIVE_PATH="$LOCAL_ARCHIVE"
+    EXPECTED_SHA="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{print $1}')"
+    RELEASE_DESC="本地构建 $(basename "$LOCAL_ARCHIVE")"
+else
+    curl -fsSL --retry 3 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o "$TMP_DIR/$CHECKSUM_NAME" "${BASE_URL}/${CHECKSUM_NAME}"
+    EXPECTED_SHA="$(awk 'NR==1 {print tolower($1)}' "$TMP_DIR/$CHECKSUM_NAME")"
+    RELEASE_DESC="$CORE_TAG"
+fi
 if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
     echo "error: 远端校验文件格式异常: ${BASE_URL}/${CHECKSUM_NAME}" >&2
     exit 1
 fi
 
-RELEASE_DESC="$CORE_TAG"
-if curl -fsSL --retry 2 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o "$TMP_DIR/$META_NAME" "${BASE_URL}/${META_NAME}" 2>/dev/null; then
+if [[ -z "$LOCAL_ARCHIVE" ]] && curl -fsSL --retry 2 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o "$TMP_DIR/$META_NAME" "${BASE_URL}/${META_NAME}" 2>/dev/null; then
     PARSED_DESC="$(python3 - "$TMP_DIR/$META_NAME" <<'PY' 2>/dev/null || true
 import json, pathlib, sys
 d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -103,20 +119,22 @@ if [[ "$FORCE" -eq 0 && -f "$XCF_DIR/Info.plist" && -f "$STAMP_FILE" ]]; then
         if [[ "$SYNC_HEADERS" -eq 1 ]]; then
             sync_include_headers
         fi
-        echo "✓ RabbitControlCore.xcframework 已是最新 Release (${RELEASE_DESC}, sha256=${EXPECTED_SHA:0:12}…)"
+        echo "✓ RabbitControlCore.xcframework 已是所选构建 (${RELEASE_DESC}, sha256=${EXPECTED_SHA:0:12}…)"
         exit 0
     fi
 fi
 
-echo "↓ 正在从 ${CORE_REPO} (${RELEASE_DESC}) 下载 ${ARCHIVE_NAME}…"
-curl -fsSL --retry 3 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o "$TMP_DIR/$ARCHIVE_NAME" "${BASE_URL}/${ARCHIVE_NAME}"
-(
-    cd "$TMP_DIR"
-    shasum -a 256 -c "$CHECKSUM_NAME"
-)
+if [[ -z "$LOCAL_ARCHIVE" ]]; then
+    echo "↓ 正在从 ${CORE_REPO} (${RELEASE_DESC}) 下载 ${ARCHIVE_NAME}…"
+    curl -fsSL --retry 3 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o "$ARCHIVE_PATH" "${BASE_URL}/${ARCHIVE_NAME}"
+    (
+        cd "$TMP_DIR"
+        shasum -a 256 -c "$CHECKSUM_NAME"
+    )
+fi
 
 mkdir -p "$TMP_DIR/extracted" "$VENDOR_DIR"
-tar -xzf "$TMP_DIR/$ARCHIVE_NAME" -C "$TMP_DIR/extracted"
+tar -xzf "$ARCHIVE_PATH" -C "$TMP_DIR/extracted"
 if [[ ! -f "$TMP_DIR/extracted/RabbitControlCore.xcframework/Info.plist" ]]; then
     echo "error: 解压产物缺少 RabbitControlCore.xcframework/Info.plist" >&2
     exit 1

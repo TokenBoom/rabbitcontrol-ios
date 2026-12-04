@@ -67,6 +67,7 @@ struct SessionView: View {
     private var usesSideInspector: Bool {
         RCLayout.prefersSessionSideInspector(
             horizontalSizeClass: horizontalClass,
+            verticalSizeClass: verticalClass,
             viewportSize: viewportSize
         )
     }
@@ -602,7 +603,12 @@ struct SessionView: View {
                 )
 
                 if PrefsStore.shared.showHUD && session.isConnected {
-                    SessionHUD(startedAt: startedAt, hud: session.hud, codec: session.activeCodec)
+                    SessionHUD(
+                        startedAt: startedAt,
+                        hud: session.hud,
+                        codec: session.activeCodec,
+                        fallbackTransport: session.activeTransport
+                    )
                         .allowsHitTesting(false)
                 }
             }
@@ -835,6 +841,17 @@ struct SessionView: View {
 
     private func disconnectedCard(reason: String) -> some View {
         let isCompact = verticalClass == .compact
+        let cardTitle: String = {
+            if session.wasPreempted || session.endedUiError?.code == RCErrorCodes.sessionPreempted {
+                return "连接已被接管"
+            }
+            if session.wasBusyControlled
+                || session.endedUiError?.code == RCErrorCodes.signalTargetInSession
+                || connectionUiError?.code == RCErrorCodes.signalTargetInSession {
+                return "目标设备正在被控制"
+            }
+            return "连接已结束"
+        }()
         return ScrollView {
             VStack(spacing: isCompact ? 12 : 16) {
                 HStack(spacing: 12) {
@@ -843,7 +860,7 @@ struct SessionView: View {
                         .frame(width: 42, height: 42)
                         .background(RCColor.warning.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("连接已结束")
+                        Text(cardTitle)
                             .font(.headline)
                             .foregroundStyle(.white)
                         Text(device.name)
@@ -990,11 +1007,7 @@ struct SessionView: View {
                     connectionUiError = uiErr
                     connectionError = uiErr.message
                     if isAutoReconnecting, autoReconnectAttempt < Self.maxAutoReconnectAttempts {
-                        let nonRetryable = uiErr.code.hasPrefix("auth.")
-                            || uiErr.code.hasPrefix("pki.")
-                            || uiErr.code == RCErrorCodes.proxyConfigConflict
-                            || uiErr.code == RCErrorCodes.accountDisabled
-                        if nonRetryable {
+                        if RCUiErrorCodec.isNonAutoReconnectError(uiErr) {
                             cancelAutoReconnect()
                         } else {
                             scheduleAutoReconnect(reason: uiErr.message, immediateDelaySec: nil)
@@ -1038,6 +1051,7 @@ struct SessionHUD: View {
     /// 没有测量值时显示占位符，不当作零。
     var hud: [String: Any]?
     var codec: VideoCodec? = nil
+    var fallbackTransport: String? = nil
 
     static func formatBitrate(_ kbps: Double?) -> String {
         guard let kbps else { return "—" }
@@ -1064,12 +1078,39 @@ struct SessionHUD: View {
         return .good
     }
 
+    static func resolvedResolutionLabel(from hud: [String: Any]?) -> String {
+        if let label = (hud?["resolution_label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !label.isEmpty {
+            return label
+        }
+        if let fallback = (hud?["resolution"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !fallback.isEmpty {
+            return fallback
+        }
+        return "—"
+    }
+
+    static func resolvedTransportLabel(from hud: [String: Any]?, fallbackTransport: String? = nil) -> String {
+        if let rawHud = hud?["transport"] as? String,
+           let formatted = SessionService.formatTransportBadge(rawHud, forSecurityShield: false) {
+            return formatted
+        }
+        if let formattedFallback = SessionService.formatTransportBadge(fallbackTransport, forSecurityShield: false) {
+            return formattedFallback
+        }
+        return "—"
+    }
+
     private var resolutionLabel: String {
-        hud?["resolution"] as? String ?? "—"
+        Self.resolvedResolutionLabel(from: hud)
     }
 
     private var transportLabel: String {
-        hud?["transport"] as? String ?? "—"
+        Self.resolvedTransportLabel(from: hud, fallbackTransport: fallbackTransport)
+    }
+
+    private var isDirectLink: Bool {
+        SessionService.isDirectTransport((hud?["transport"] as? String) ?? fallbackTransport)
     }
 
     private var rttNumber: Double? { (hud?["rtt_ms"] as? NSNumber)?.doubleValue }
@@ -1096,7 +1137,7 @@ struct SessionHUD: View {
                 }
                 Text("·").foregroundStyle(.white.opacity(0.35))
                 Text(transportLabel)
-                    .foregroundStyle(Color(hex: 0x8AB4FF))
+                    .foregroundStyle(isDirectLink ? Color(hex: 0x6EE7B7) : Color(hex: 0x8AB4FF))
                 if let codec {
                     Text("·").foregroundStyle(.white.opacity(0.35))
                     Text(codec.shortLabel)

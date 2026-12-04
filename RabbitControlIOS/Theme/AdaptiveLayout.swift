@@ -5,9 +5,14 @@ import SwiftUI
 /// 布局结构一律由 Size Class 与实时容器视口几何尺寸共同决定，不硬编码 `UIDevice` 型号，
 /// 确保 iPad 全屏、2/3 分屏、台前调度以及 1/3 侧拉窄窗均可平滑切换。
 nonisolated enum RCLayout {
-    /// 是否启用 iPad 工作台侧边栏框架（`regular` 水平尺寸类）。
-    static func usesWorkspaceSplit(_ horizontalSizeClass: UserInterfaceSizeClass?) -> Bool {
-        horizontalSizeClass == .regular
+    /// 是否启用 iPad 工作台侧边栏框架（仅在水平与垂直尺寸类同为 `regular` 时启用；
+    /// 既保证 iPhone Plus / Pro Max 横屏 `regular × compact` 绝不误切分栏而销毁手机导航与全屏会话，
+    /// 也保证 iPad 1/3 窄分屏 `compact × regular` 自动回退手机单栏布局）。
+    static func usesWorkspaceSplit(
+        horizontalSizeClass: UserInterfaceSizeClass?,
+        verticalSizeClass: UserInterfaceSizeClass?
+    ) -> Bool {
+        horizontalSizeClass == .regular && verticalSizeClass == .regular
     }
 
     /// 登录页是否采用左右双栏排布。
@@ -52,12 +57,16 @@ nonisolated enum RCLayout {
         }
     }
 
-    /// 远控会话是否使用右侧并排侧边工具抽屉替代模态半屏 Sheet。
+    /// 远控会话是否使用右侧并排侧边工具抽屉替代模态半屏 Sheet（仅限横竖均为 `regular` 的 iPad 宽屏视口，
+    /// 防止 iPhone Plus / Pro Max 横屏 `regular × compact` 误弹侧栏挤压高度）。
     static func prefersSessionSideInspector(
         horizontalSizeClass: UserInterfaceSizeClass?,
+        verticalSizeClass: UserInterfaceSizeClass?,
         viewportSize: CGSize
     ) -> Bool {
-        horizontalSizeClass == .regular && viewportSize.width >= 720
+        horizontalSizeClass == .regular
+            && verticalSizeClass == .regular
+            && viewportSize.width >= 720
     }
 
     /// 会话内悬浮键盘扩展条是否使用紧凑单行胶囊排布。

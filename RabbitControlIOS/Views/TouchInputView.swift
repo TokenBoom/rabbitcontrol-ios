@@ -47,6 +47,55 @@ final class TouchInputUIView: UIView {
     }
     /// 外部是否处于「拖拽锁定」切换态（单击可解锁释放）。
     var externalDragLocked = false
+    /// 被控端当前生效鼠标模式（`"smart"` | `"remote"` | `"local"`）。
+    var remoteMouseMode = "smart" {
+        didSet {
+            guard oldValue != remoteMouseMode else { return }
+            applyCursorSprite()
+            updateCursorVisibility(active: false)
+        }
+    }
+    /// 智能鼠标模式下被控端推送的实时 RGBA8 光标形状与显隐状态。
+    var remoteCursorShape: SessionService.CursorShape? {
+        didSet {
+            guard oldValue != remoteCursorShape else { return }
+            applyCursorSprite()
+            updateCursorVisibility(active: false)
+        }
+    }
+
+    nonisolated static func cursorSpriteMetrics(for shape: SessionService.CursorShape) -> (size: CGSize, anchor: CGPoint) {
+        let w = CGFloat(max(shape.width, 1))
+        let h = CGFloat(max(shape.height, 1))
+        let size: CGSize
+        if (50...800).contains(shape.scalePct) {
+            let scale = CGFloat(shape.scalePct) / 100.0
+            var logicalW = max(1, w / scale)
+            var logicalH = max(1, h / scale)
+            let maxLogical = max(logicalW, logicalH)
+            if maxLogical > 64 {
+                let fit = 64.0 / maxLogical
+                logicalW *= fit
+                logicalH *= fit
+            }
+            size = CGSize(
+                width: max(1, (logicalW * 2).rounded() / 2),
+                height: max(1, (logicalH * 2).rounded() / 2)
+            )
+        } else {
+            let maxPx = max(w, h)
+            let baseScale: CGFloat = maxPx > 40 ? 0.5 : 1.0
+            let rawMaxPt = maxPx * baseScale
+            let clampedMaxPt = min(36, max(16, rawMaxPt))
+            let factor = clampedMaxPt / maxPx
+            size = CGSize(width: round(w * factor * 2) / 2, height: round(h * factor * 2) / 2)
+        }
+        let anchor = CGPoint(
+            x: min(max((CGFloat(shape.hotspotX) + 0.5) / w, 0), 1),
+            y: min(max((CGFloat(shape.hotspotY) + 0.5) / h, 0), 1)
+        )
+        return (size, anchor)
+    }
 
     var zoomPan: ZoomPanState? {
         didSet {
@@ -130,6 +179,7 @@ final class TouchInputUIView: UIView {
 
     private let cursorLayer = CAShapeLayer()
     private let cursorDotLayer = CAShapeLayer()
+    private let cursorSpriteLayer = CALayer()
     private let lightImpact = UIImpactFeedbackGenerator(style: .light)
     private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
 
@@ -181,11 +231,50 @@ final class TouchInputUIView: UIView {
         cursorDotLayer.position = CGPoint(x: radius, y: radius)
         cursorLayer.addSublayer(cursorDotLayer)
         layer.addSublayer(cursorLayer)
+
+        cursorSpriteLayer.contentsGravity = .resize
+        cursorSpriteLayer.magnificationFilter = .trilinear
+        cursorSpriteLayer.minificationFilter = .trilinear
+        cursorSpriteLayer.shadowColor = UIColor.black.cgColor
+        cursorSpriteLayer.shadowOpacity = 0.28
+        cursorSpriteLayer.shadowRadius = 1.8
+        cursorSpriteLayer.shadowOffset = CGSize(width: 0, height: 0.8)
+        cursorSpriteLayer.opacity = 0
+        layer.addSublayer(cursorSpriteLayer)
+
         styleCursorLayer()
+        applyCursorSprite()
     }
 
     private var showsVirtualCursor: Bool {
         !watchOnly && !trackpadOnly && inputMode == .trackpad
+    }
+
+    private var hasActiveSmartSprite: Bool {
+        remoteMouseMode == "smart"
+            && remoteCursorShape?.hasCustomShape == true
+            && remoteCursorShape?.image != nil
+    }
+
+    private var isRemoteSmartCursorHidden: Bool {
+        remoteMouseMode == "smart" && remoteCursorShape?.visible == false
+    }
+
+    private func applyCursorSprite() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if hasActiveSmartSprite, let shape = remoteCursorShape, let img = shape.image {
+            let metrics = Self.cursorSpriteMetrics(for: shape)
+            let spriteScale = shape.scalePct >= 150 ? CGFloat(shape.scalePct) / 100.0 : 1.0
+            cursorSpriteLayer.contentsScale = max(traitCollection.displayScale, spriteScale)
+            cursorSpriteLayer.contents = img
+            cursorSpriteLayer.bounds = CGRect(origin: .zero, size: metrics.size)
+            cursorSpriteLayer.anchorPoint = metrics.anchor
+        } else {
+            cursorSpriteLayer.contents = nil
+            cursorSpriteLayer.opacity = 0
+        }
+        CATransaction.commit()
     }
 
     private func styleCursorLayer() {
@@ -200,24 +289,66 @@ final class TouchInputUIView: UIView {
     }
 
     private func syncCursorPosition() {
-        guard showsVirtualCursor, viewportSize.width > 0, viewportSize.height > 0 else { return }
+        guard !watchOnly, !trackpadOnly, viewportSize.width > 0, viewportSize.height > 0 else { return }
         let rect = zoomPan?.videoRect(in: viewportSize) ?? CGRect(origin: .zero, size: viewportSize)
         let cur = cursor
         let pt = CGPoint(x: rect.minX + cur.x * rect.width, y: rect.minY + cur.y * rect.height)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         cursorLayer.position = pt
+        cursorSpriteLayer.position = pt
         CATransaction.commit()
     }
 
     private func updateCursorVisibility(active: Bool) {
         cursorFadeWork?.cancel()
         cursorFadeWork = nil
-        guard showsVirtualCursor else {
+        guard !watchOnly, !trackpadOnly else {
             cursorLayer.opacity = 0
+            cursorSpriteLayer.opacity = 0
+            return
+        }
+        if !showsVirtualCursor {
+            // 直触模式下仅在悬停移鼠或拖拽期间按需短暂显示智能光标精灵，平时完全隐藏不遮挡落点
+            let directDraggingOrHovering = active
+                && hasActiveSmartSprite
+                && !isRemoteSmartCursorHidden
+                && (phase == .directHover || phase == .directDrag || phase == .threeFingerDrag || effectiveLeftHeld)
+            cursorLayer.opacity = 0
+            if directDraggingOrHovering {
+                syncCursorPosition()
+                cursorSpriteLayer.opacity = 0.95
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, !self.showsVirtualCursor, !self.effectiveLeftHeld else { return }
+                    self.cursorSpriteLayer.opacity = 0
+                }
+                cursorFadeWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+            } else {
+                cursorSpriteLayer.opacity = 0
+            }
             return
         }
         syncCursorPosition()
+        if isRemoteSmartCursorHidden && !active && !effectiveLeftHeld {
+            cursorLayer.opacity = 0
+            cursorSpriteLayer.opacity = 0
+            return
+        }
+        if hasActiveSmartSprite {
+            cursorLayer.opacity = 0
+            cursorSpriteLayer.opacity = (active || effectiveLeftHeld) ? 1.0 : 0.72
+            if active {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.showsVirtualCursor, !self.effectiveLeftHeld else { return }
+                    self.cursorSpriteLayer.opacity = self.isRemoteSmartCursorHidden ? 0 : 0.65
+                }
+                cursorFadeWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
+            }
+            return
+        }
+        cursorSpriteLayer.opacity = 0
         cursorLayer.opacity = (active || effectiveLeftHeld) ? 0.95 : 0.32
         if active {
             let work = DispatchWorkItem { [weak self] in
@@ -316,6 +447,9 @@ final class TouchInputUIView: UIView {
     private func sendMove(_ p: CGPoint) {
         let clamped = CGPoint(x: min(max(p.x, 0), 1), y: min(max(p.y, 0), 1))
         cursor = clamped
+        if !showsVirtualCursor && hasActiveSmartSprite {
+            updateCursorVisibility(active: true)
+        }
         onMove(Double(clamped.x), Double(clamped.y))
     }
 
@@ -1046,16 +1180,20 @@ enum RemoteHardwareKeyMap {
 struct SplitCursorOverlayView: UIViewRepresentable {
     var zoomPan: ZoomPanState
     var leftHeld: Bool
+    var mouseMode = "smart"
+    var cursorShape: SessionService.CursorShape? = nil
 
     func makeUIView(context: Context) -> SplitCursorUIView {
         let view = SplitCursorUIView()
         view.zoomPan = zoomPan
         view.bindCursorUpdates()
+        view.setRemoteCursor(mouseMode: mouseMode, shape: cursorShape)
         return view
     }
 
     func updateUIView(_ uiView: SplitCursorUIView, context: Context) {
         uiView.zoomPan = zoomPan
+        uiView.setRemoteCursor(mouseMode: mouseMode, shape: cursorShape)
         uiView.setLeftHeld(leftHeld)
     }
 
@@ -1063,7 +1201,10 @@ struct SplitCursorOverlayView: UIViewRepresentable {
         weak var zoomPan: ZoomPanState?
         private let cursorLayer = CAShapeLayer()
         private let dotLayer = CAShapeLayer()
+        private let spriteLayer = CALayer()
         private var leftHeld = false
+        private var remoteMouseMode = "smart"
+        private var remoteCursorShape: SessionService.CursorShape?
         private var fadeWork: DispatchWorkItem?
 
         override init(frame: CGRect) {
@@ -1086,6 +1227,17 @@ struct SplitCursorOverlayView: UIViewRepresentable {
             dotLayer.position = CGPoint(x: radius, y: radius)
             cursorLayer.addSublayer(dotLayer)
             layer.addSublayer(cursorLayer)
+
+            spriteLayer.contentsGravity = .resize
+            spriteLayer.magnificationFilter = .trilinear
+            spriteLayer.minificationFilter = .trilinear
+            spriteLayer.shadowColor = UIColor.black.cgColor
+            spriteLayer.shadowOpacity = 0.28
+            spriteLayer.shadowRadius = 1.8
+            spriteLayer.shadowOffset = CGSize(width: 0, height: 0.8)
+            spriteLayer.opacity = 0
+            layer.addSublayer(spriteLayer)
+
             applyStyle()
         }
 
@@ -1094,6 +1246,38 @@ struct SplitCursorOverlayView: UIViewRepresentable {
         override func layoutSubviews() {
             super.layoutSubviews()
             reposition()
+        }
+
+        private var hasSmartSprite: Bool {
+            remoteMouseMode == "smart"
+                && remoteCursorShape?.hasCustomShape == true
+                && remoteCursorShape?.image != nil
+        }
+
+        private var isRemoteHidden: Bool {
+            remoteMouseMode == "smart" && remoteCursorShape?.visible == false
+        }
+
+        func setRemoteCursor(mouseMode: String, shape: SessionService.CursorShape?) {
+            guard remoteMouseMode != mouseMode || remoteCursorShape != shape else { return }
+            remoteMouseMode = mouseMode
+            remoteCursorShape = shape
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if hasSmartSprite, let shape, let img = shape.image {
+                let metrics = TouchInputUIView.cursorSpriteMetrics(for: shape)
+                let spriteScale = shape.scalePct >= 150 ? CGFloat(shape.scalePct) / 100.0 : 1.0
+                spriteLayer.contentsScale = max(traitCollection.displayScale, spriteScale)
+                spriteLayer.contents = img
+                spriteLayer.bounds = CGRect(origin: .zero, size: metrics.size)
+                spriteLayer.anchorPoint = metrics.anchor
+            } else {
+                spriteLayer.contents = nil
+                spriteLayer.opacity = 0
+            }
+            CATransaction.commit()
+            reposition()
+            refreshIdleOpacity()
         }
 
         func bindCursorUpdates() {
@@ -1139,16 +1323,36 @@ struct SplitCursorOverlayView: UIViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             cursorLayer.position = pt
+            spriteLayer.position = pt
             CATransaction.commit()
+        }
+
+        private func refreshIdleOpacity() {
+            if isRemoteHidden && !leftHeld {
+                cursorLayer.opacity = 0
+                spriteLayer.opacity = 0
+            } else if hasSmartSprite {
+                cursorLayer.opacity = 0
+                spriteLayer.opacity = leftHeld ? 1.0 : 0.72
+            } else {
+                spriteLayer.opacity = 0
+                cursorLayer.opacity = leftHeld ? 0.95 : 0.35
+            }
         }
 
         private func bumpVisibility() {
             fadeWork?.cancel()
             fadeWork = nil
-            cursorLayer.opacity = 0.95
+            if hasSmartSprite {
+                cursorLayer.opacity = 0
+                spriteLayer.opacity = 1.0
+            } else {
+                spriteLayer.opacity = 0
+                cursorLayer.opacity = 0.95
+            }
             let work = DispatchWorkItem { [weak self] in
                 guard let self, !self.leftHeld else { return }
-                self.cursorLayer.opacity = 0.32
+                self.refreshIdleOpacity()
             }
             fadeWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
@@ -1177,6 +1381,8 @@ struct TouchInputView: UIViewRepresentable {
         view.trackpadOnly = trackpadOnly
         view.externalSustainedLeftHold = session.isSustainedLeftHold
         view.externalDragLocked = session.isDragLocked
+        view.remoteMouseMode = session.mouseMode
+        view.remoteCursorShape = session.cursorShape
         view.zoomPan = zoomPan
         view.onMove = { [weak session] nx, ny in session?.sendMouseMove(nx: nx, ny: ny) }
         view.onButton = { [weak session] button, pressed in session?.sendMouseButton(button: button, pressed: pressed) }

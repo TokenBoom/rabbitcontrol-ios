@@ -1,12 +1,12 @@
 {
   "spec_repo": "TokenBoom/rabbitcontrol-spec",
-  "spec_version": "1.0.0",
+  "spec_version": "1.0.1",
   "files": [
     {
       "artifact": "swift-ios",
       "source": "dist/swift-ios/RCErrorModels.swift",
       "target": "RabbitControlIOS/Generated/RCErrorModels.swift",
-      "sha256": "f2abb402013d3899c19146a6daaedebadf937db9919ae37beedb7142c9e1ac91"
+      "sha256": "dd20a3411f0dfe32581fa2aa6a39916b8b26db9e21feb88f1a81a3440395beb1"
     }
   ]
 }

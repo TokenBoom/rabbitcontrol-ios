@@ -26,7 +26,12 @@ struct RemoteVideoView: View {
                 if inputEnabled {
                     TouchInputView(session: session, zoomPan: zoomPan, watchOnly: watchOnly)
                 } else if !watchOnly {
-                    SplitCursorOverlayView(zoomPan: zoomPan, leftHeld: session.isSustainedLeftHold)
+                    SplitCursorOverlayView(
+                        zoomPan: zoomPan,
+                        leftHeld: session.isSustainedLeftHold,
+                        mouseMode: session.mouseMode,
+                        cursorShape: session.cursorShape
+                    )
                         .allowsHitTesting(false)
                 }
                 if !zoomPan.hasPresentedFrame {

@@ -63,6 +63,7 @@ install team="XLH6BHWSX2": fetch-core gen
         DEVELOPMENT_TEAM="{{team}}" \
         CODE_SIGN_STYLE=Automatic \
         CODE_SIGN_ENTITLEMENTS="$TMP_ENT" \
+        ENABLE_DEBUG_DYLIB=NO \
         -allowProvisioningUpdates
     xcrun devicectl device install app --device "$CORE_ID" DerivedData/Build/Products/Debug-iphoneos/RabbitControlIOS.app
     xcrun devicectl device process launch --device "$CORE_ID" com.rabbitcontrol.ios || echo "✓ 已安装完成（手机当前锁屏，解锁后即可直接打开 RabbitControl）"
@@ -87,6 +88,7 @@ testflight team="XLH6BHWSX2": fetch-core
         DEVELOPMENT_TEAM="{{team}}" \
         CODE_SIGN_STYLE=Automatic \
         CODE_SIGN_ENTITLEMENTS="$TMP_ENT" \
+        ENABLE_DEBUG_DYLIB=NO \
         -allowProvisioningUpdates
     xcodebuild -exportArchive \
         -archivePath DerivedData/RabbitControlIOS.xcarchive \

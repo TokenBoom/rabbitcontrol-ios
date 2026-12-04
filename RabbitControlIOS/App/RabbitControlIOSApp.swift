@@ -16,6 +16,8 @@ struct RabbitControlIOSApp: App {
     @UIApplicationDelegateAdaptor(RabbitControlAppDelegate.self) private var appDelegate
 
     init() {
+        CoreClient.installProcessSignalGuards()
+        DebugLogStore.shared.bootstrapProcessEnvironment()
         _ = rc_apple_media_init()
         ProxyConfigStore.shared.applyPersistedOnStartup()
         let target = AuthService.shared.serverTarget

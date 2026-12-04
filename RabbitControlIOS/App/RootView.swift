@@ -3,12 +3,28 @@ import SwiftUI
 struct RootView: View {
     enum Tab: Hashable { case devices, assist, profile }
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.scenePhase) private var scenePhase
     @State private var assistFlow = AssistFlow.shared
     @State private var inputPrefs = InteractionPrefs.shared
     @State private var lockStore = AppLockStore.shared
     @State private var selection: Tab = .devices
+    @State private var latchedWorkspaceSplit: Bool?
     private var auth: AuthService { .shared }
+
+    private var computedWorkspaceSplit: Bool {
+        SessionOrientationLock.isPad && RCLayout.usesWorkspaceSplit(
+            horizontalSizeClass: horizontalSizeClass,
+            verticalSizeClass: verticalSizeClass
+        )
+    }
+
+    private var effectiveWorkspaceSplit: Bool {
+        if assistFlow.sessionActive, let latchedWorkspaceSplit {
+            return latchedWorkspaceSplit
+        }
+        return computedWorkspaceSplit
+    }
 
     var body: some View {
         Group {
@@ -42,12 +58,15 @@ struct RootView: View {
         .onChange(of: scenePhase) { _, newPhase in
             lockStore.handleScenePhase(newPhase)
         }
+        .onChange(of: assistFlow.sessionActive) { _, active in
+            latchedWorkspaceSplit = active ? computedWorkspaceSplit : nil
+        }
     }
 
-    /// 登录后的主页：`compact` 保持单栏 + 底部标签栏，`regular`（iPad 宽屏）切换至侧边栏工作台。
+    /// 登录后的主页：手机（含 Pro Max 横屏）与 iPad 窄分屏保持单栏 + 底部标签栏，iPad 宽屏切换至侧边栏工作台；会话在途期间锁存分支防旋转销毁。
     @ViewBuilder
     private var home: some View {
-        if RCLayout.usesWorkspaceSplit(horizontalSizeClass) {
+        if effectiveWorkspaceSplit {
             IPadWorkspaceView(selection: $selection)
         } else {
             phoneHome

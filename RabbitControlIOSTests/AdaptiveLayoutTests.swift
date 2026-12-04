@@ -16,11 +16,17 @@ struct AdaptiveLayoutTests {
         #expect(SessionOrientationLock.resolvedMask(for: .portrait, isPad: false) == .portrait)
     }
 
-    @Test("仅 regular 水平尺寸类启用 iPad 工作台分栏框架，窄分屏自动回退手机布局")
-    func workspaceSplitFollowsHorizontalSizeClass() {
-        #expect(RCLayout.usesWorkspaceSplit(.regular) == true)
-        #expect(RCLayout.usesWorkspaceSplit(.compact) == false)
-        #expect(RCLayout.usesWorkspaceSplit(nil) == false)
+    @Test("仅横竖同为 regular 尺寸类启用 iPad 工作台分栏框架，iPhone Pro Max 横屏与窄分屏保持手机布局")
+    func workspaceSplitRequiresBothRegularSizeClasses() {
+        // iPad 全屏 / 2/3 Split View
+        #expect(RCLayout.usesWorkspaceSplit(horizontalSizeClass: .regular, verticalSizeClass: .regular) == true)
+        // iPhone Plus / Pro Max 横屏（956×440，regular × compact）：绝不能切换至 IPadWorkspaceView 导致全屏远控会话被连根销毁
+        #expect(RCLayout.usesWorkspaceSplit(horizontalSizeClass: .regular, verticalSizeClass: .compact) == false)
+        // 标准 iPhone 竖屏 / iPad 1/3 窄分屏（compact × regular）
+        #expect(RCLayout.usesWorkspaceSplit(horizontalSizeClass: .compact, verticalSizeClass: .regular) == false)
+        // 标准 iPhone 横屏（compact × compact）
+        #expect(RCLayout.usesWorkspaceSplit(horizontalSizeClass: .compact, verticalSizeClass: .compact) == false)
+        #expect(RCLayout.usesWorkspaceSplit(horizontalSizeClass: nil, verticalSizeClass: nil) == false)
     }
 
     @Test("登录页在 iPad 横竖屏与 iPhone 横屏启用双栏，无障碍超大字号回退单栏")
@@ -124,18 +130,29 @@ struct AdaptiveLayoutTests {
         )
     }
 
-    @Test("会话右侧工具抽屉与单行键盘扩展条按实时舞台宽度自适应")
+    @Test("会话右侧工具抽屉与单行键盘扩展条按实时舞台宽度与垂直尺寸类自适应")
     func sessionSideInspectorAndKeyboardBarBreakpoints() {
+        // iPad 横屏 / 竖屏宽视口（regular × regular）
         #expect(
             RCLayout.prefersSessionSideInspector(
                 horizontalSizeClass: .regular,
+                verticalSizeClass: .regular,
                 viewportSize: CGSize(width: 1194, height: 834)
             ) == true
         )
         #expect(
             RCLayout.prefersSessionSideInspector(
                 horizontalSizeClass: .regular,
+                verticalSizeClass: .regular,
                 viewportSize: CGSize(width: 580, height: 834)
+            ) == false
+        )
+        // iPhone 16 Pro Max 横屏（956×440，regular × compact）：使用底部半屏 Sheet 而非 iPad 右侧常驻抽屉
+        #expect(
+            RCLayout.prefersSessionSideInspector(
+                horizontalSizeClass: .regular,
+                verticalSizeClass: .compact,
+                viewportSize: CGSize(width: 956, height: 440)
             ) == false
         )
         // iPad 横屏展开右侧抽屉后左侧舞台仍有 ~818pt，保持单行胶囊键盘条
@@ -150,6 +167,39 @@ struct AdaptiveLayoutTests {
             RCLayout.prefersSingleRowKeyboardBar(
                 verticalSizeClass: .regular,
                 availableWidth: 500
+            ) == false
+        )
+    }
+
+    @Test("iPhone 16 Pro Max 竖屏进入会话自动锁横屏全流程尺寸类不触发根布局切换或分屏触控板")
+    func iPhoneProMaxPortraitToLandscapeSessionRotationStability() {
+        let portrait = CGSize(width: 440, height: 956)
+        let landscape = CGSize(width: 956, height: 440)
+
+        // 竖屏（compact × regular）与锁横屏落地后（regular × compact）均保持 phoneHome，不销毁 fullScreenCover
+        let portraitSplit = RCLayout.usesWorkspaceSplit(horizontalSizeClass: .compact, verticalSizeClass: .regular)
+        let landscapeSplit = RCLayout.usesWorkspaceSplit(horizontalSizeClass: .regular, verticalSizeClass: .compact)
+        #expect(portraitSplit == false)
+        #expect(landscapeSplit == false)
+        #expect(portraitSplit == landscapeSplit)
+
+        // 竖屏触控板分屏仅在竖屏生效，横屏落地后自动收起全屏舞台
+        #expect(
+            RCLayout.shouldUseSessionSplitTrackpad(
+                portraitLayout: .auto,
+                touchMode: .trackpad,
+                watchOnly: false,
+                verticalSizeClass: .regular,
+                viewportSize: portrait
+            ) == true
+        )
+        #expect(
+            RCLayout.shouldUseSessionSplitTrackpad(
+                portraitLayout: .auto,
+                touchMode: .trackpad,
+                watchOnly: false,
+                verticalSizeClass: .compact,
+                viewportSize: landscape
             ) == false
         )
     }

@@ -100,6 +100,7 @@ struct LoginView: View {
     private var landscape: Bool { verticalSizeClass == .compact && !typeSize.isAccessibilitySize }
     private var isPadTwoColumn: Bool {
         horizontalSizeClass == .regular
+            && verticalSizeClass == .regular
             && RCLayout.prefersTwoColumnLogin(
                 horizontalSizeClass: horizontalSizeClass,
                 verticalSizeClass: verticalSizeClass,

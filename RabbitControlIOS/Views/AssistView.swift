@@ -114,7 +114,7 @@ struct AssistView: View {
     private var auth: AuthService { .shared }
     private var runtime: RuntimeService { .shared }
     private var landscape: Bool { verticalSizeClass == .compact && !typeSize.isAccessibilitySize }
-    private var isRegularPad: Bool { horizontalSizeClass == .regular }
+    private var isRegularPad: Bool { horizontalSizeClass == .regular && verticalSizeClass == .regular }
     private var isPadTwoColumn: Bool {
         isRegularPad && RCLayout.prefersTwoColumnAssist(
             verticalSizeClass: verticalSizeClass,

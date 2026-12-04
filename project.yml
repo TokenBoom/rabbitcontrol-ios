@@ -69,6 +69,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.rabbitcontrol.ios
+        SWIFT_OBJC_BRIDGING_HEADER: RabbitControlIOS/Core/RabbitControlBridge.h
         CODE_SIGN_ENTITLEMENTS: RabbitControlIOS/RabbitControlIOS.entitlements
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         # Xcode 将构建设置与上方 info.properties 合并为最终 Info.plist。

@@ -18,11 +18,21 @@ nonisolated struct RCUiErrorFailure: LocalizedError, Equatable, Sendable {
 
 /// 统一结构化错误解码与原生系统错误归一化工具。
 ///
-/// 对齐 `rabbitcontrol-spec` v1.0.0 与 `rc-mobile-ffi` 错误信封约定：
+/// 对齐 `rabbitcontrol-spec` v1.0.1 与 `rc-mobile-ffi` 错误信封约定：
 /// - 统一 FFI 错误信封与 `SessionUpdate` 使用 snake_case `ui_error`；
 /// - `ServerStatusSnapshot` 与 `WolAckResult` 成功载荷内使用 camelCase `uiError`；
 /// - 本地 Keychain (`OSStatus`) 与 `URLError` 统一经 `rc_ui_error_resolve` 归一化为 iOS 中文目录。
 nonisolated enum RCUiErrorCodec {
+
+    /// 判断结构化错误是否属于严禁静默自动重连的终态错误（鉴权、证书、代理冲突、账号停用、被接管或目标正在被控）。
+    static func isNonAutoReconnectError(_ error: RCUiError) -> Bool {
+        error.code.hasPrefix("auth.")
+            || error.code.hasPrefix("pki.")
+            || error.code == RCErrorCodes.proxyConfigConflict
+            || error.code == RCErrorCodes.accountDisabled
+            || error.code == RCErrorCodes.sessionPreempted
+            || error.code == RCErrorCodes.signalTargetInSession
+    }
 
     /// 从 JSON 字典解码 `RCUiError`（兼容 wire alias 归一化）。
     static func decode(from dict: [String: Any]?) -> RCUiError? {

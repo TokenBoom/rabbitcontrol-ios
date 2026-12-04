@@ -1,4 +1,5 @@
 import AVFAudio
+import CoreGraphics
 import Foundation
 import RabbitControlCore
 import UIKit
@@ -61,13 +62,98 @@ final class SessionService {
     private(set) var hostScreenLocked = false
     private(set) var hostCaptureSuspended = false
     private(set) var mouseMode = "smart"
+    private(set) var cursorShape: CursorShape?
     private(set) var terminalLockState: TerminalLockState?
     private(set) var lastTerminalUnlockResult: TerminalUnlockResult?
     private(set) var virtualDisplayError: String?
     private(set) var toolPermissions: ToolPermissions = .allAllowed
     private(set) var endedUiError: RCUiError?
     private(set) var endedRecoverable = false
+    private(set) var wasPreempted = false
+    private(set) var wasBusyControlled = false
     private(set) var lastToolDeniedError: RCUiError?
+    private var disconnectedAutoReconnectEligible: Bool?
+    private var lastAutoBitrateSentBps = 0
+    private struct CursorCacheKey: Hashable {
+        let shapeID: UInt64
+        let scalePct: Int
+    }
+    private var cursorImageCache: [CursorCacheKey: CGImage] = [:]
+    private var cursorCacheOrder: [CursorCacheKey] = []
+    private static let maxCursorShapeCache = 48
+
+    /// 智能鼠标模式下被控端推送的实时光标可见性与 RGBA8 形状（对应 core `SessionUpdate::CursorShapeState`）。
+    nonisolated struct CursorShape: Equatable, Sendable {
+        let visible: Bool
+        let hasCustomShape: Bool
+        let shapeID: UInt64
+        let width: Int
+        let height: Int
+        let hotspotX: Int
+        let hotspotY: Int
+        /// 位图相对逻辑点尺寸的缩放百分比（`0` = 旧端未上报；`100` = 1×；`200` = 2× Retina）。
+        let scalePct: Int
+        let image: CGImage?
+
+        init(
+            visible: Bool,
+            hasCustomShape: Bool,
+            shapeID: UInt64,
+            width: Int,
+            height: Int,
+            hotspotX: Int,
+            hotspotY: Int,
+            scalePct: Int = 0,
+            image: CGImage?
+        ) {
+            self.visible = visible
+            self.hasCustomShape = hasCustomShape
+            self.shapeID = shapeID
+            self.width = width
+            self.height = height
+            self.hotspotX = hotspotX
+            self.hotspotY = hotspotY
+            self.scalePct = scalePct
+            self.image = image
+        }
+
+        static func == (lhs: CursorShape, rhs: CursorShape) -> Bool {
+            lhs.visible == rhs.visible
+                && lhs.hasCustomShape == rhs.hasCustomShape
+                && lhs.shapeID == rhs.shapeID
+                && lhs.width == rhs.width
+                && lhs.height == rhs.height
+                && lhs.hotspotX == rhs.hotspotX
+                && lhs.hotspotY == rhs.hotspotY
+                && lhs.scalePct == rhs.scalePct
+                && ((lhs.image == nil) == (rhs.image == nil))
+        }
+
+        static func decodeRGBA8Image(base64: String, width: Int, height: Int) -> CGImage? {
+            guard (1...512).contains(width),
+                  (1...512).contains(height),
+                  base64.utf8.count <= 1_500_000,
+                  let rawData = Data(base64Encoded: base64, options: [.ignoreUnknownCharacters]),
+                  rawData.count == width * height * 4,
+                  let provider = CGDataProvider(data: rawData as CFData) else {
+                return nil
+            }
+            let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue)
+            return CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )
+        }
+    }
 
     nonisolated struct TerminalLockState: Equatable, Sendable {
         let required: Bool
@@ -330,6 +416,9 @@ final class SessionService {
         let width, height, fps, maxFps: Int
         let nativeWidth: Int?
         let nativeHeight: Int?
+        let displayWidth: Int
+        let displayHeight: Int
+        let displayHidpi: Bool
         let presets: [Preset]
         let codec: VideoCodec?
         let supportedCodecs: [VideoCodec]
@@ -339,6 +428,7 @@ final class SessionService {
 
         private enum CodingKeys: String, CodingKey {
             case width, height, nativeWidth, nativeHeight, fps, maxFps, presets
+            case displayWidth, displayHeight, displayHidpi
             case codec, supportedCodecs, clientSupportsHevc, clientSupportsAv1, advisory
         }
 
@@ -354,12 +444,18 @@ final class SessionService {
             clientSupportsAv1: Bool = VideoCodec.isHardwareAV1DecodeSupported,
             advisory: Advisory? = nil,
             nativeWidth: Int? = nil,
-            nativeHeight: Int? = nil
+            nativeHeight: Int? = nil,
+            displayWidth: Int = 0,
+            displayHeight: Int = 0,
+            displayHidpi: Bool = false
         ) {
             self.width = width
             self.height = height
             self.nativeWidth = nativeWidth
             self.nativeHeight = nativeHeight
+            self.displayWidth = displayWidth
+            self.displayHeight = displayHeight
+            self.displayHidpi = displayHidpi
             self.fps = fps
             self.maxFps = maxFps
             self.presets = presets
@@ -376,6 +472,17 @@ final class SessionService {
             height = try c.decode(Int.self, forKey: .height)
             nativeWidth = try c.decodeIfPresent(Int.self, forKey: .nativeWidth)
             nativeHeight = try c.decodeIfPresent(Int.self, forKey: .nativeHeight)
+            let decodedDisplayW = try c.decodeIfPresent(Int.self, forKey: .displayWidth) ?? 0
+            let decodedDisplayH = try c.decodeIfPresent(Int.self, forKey: .displayHeight) ?? 0
+            if decodedDisplayW > 0 && decodedDisplayH > 0 {
+                displayWidth = decodedDisplayW
+                displayHeight = decodedDisplayH
+                displayHidpi = try c.decodeIfPresent(Bool.self, forKey: .displayHidpi) ?? false
+            } else {
+                displayWidth = 0
+                displayHeight = 0
+                displayHidpi = false
+            }
             fps = try c.decode(Int.self, forKey: .fps)
             maxFps = try c.decode(Int.self, forKey: .maxFps)
             presets = try c.decodeIfPresent([Preset].self, forKey: .presets) ?? []
@@ -418,7 +525,36 @@ final class SessionService {
             return list
         }
 
-        func updating(width: Int? = nil, height: Int? = nil, fps: Int? = nil, codec: VideoCodec? = nil) -> DisplayConfig {
+        /// 判断预设是否对应当前生效的流像素或 HiDPI 逻辑显示模式。
+        func matchesPreset(_ preset: Preset) -> Bool {
+            if preset.width == width && preset.height == height {
+                return true
+            }
+            if displayHidpi, displayWidth > 0, displayHeight > 0,
+               preset.width == displayWidth && preset.height == displayHeight {
+                return true
+            }
+            return false
+        }
+
+        /// 菜单展示的当前分辨率摘要（HiDPI 缩放/1:1 直出时同时标注逻辑模式与物理流像素）。
+        var resolutionSummary: String {
+            if displayHidpi, displayWidth > 0, displayHeight > 0,
+               (displayWidth != width || displayHeight != height) {
+                return "\(displayWidth) × \(displayHeight) HiDPI (\(width)×\(height))"
+            }
+            return "\(width) × \(height)"
+        }
+
+        func updating(
+            width: Int? = nil,
+            height: Int? = nil,
+            fps: Int? = nil,
+            codec: VideoCodec? = nil,
+            displayWidth: Int? = nil,
+            displayHeight: Int? = nil,
+            displayHidpi: Bool? = nil
+        ) -> DisplayConfig {
             DisplayConfig(
                 width: width ?? self.width,
                 height: height ?? self.height,
@@ -431,7 +567,10 @@ final class SessionService {
                 clientSupportsAv1: clientSupportsAv1,
                 advisory: advisory,
                 nativeWidth: nativeWidth,
-                nativeHeight: nativeHeight
+                nativeHeight: nativeHeight,
+                displayWidth: displayWidth ?? self.displayWidth,
+                displayHeight: displayHeight ?? self.displayHeight,
+                displayHidpi: displayHidpi ?? self.displayHidpi
             )
         }
 
@@ -472,9 +611,12 @@ final class SessionService {
     /// 收养已由运行时(信令)建立的会话,接管轮询与输入。
     func adopt(sessionID id: UInt64, watchOnly: Bool, deviceID: String? = nil, toolsOnly: Bool = false) {
         close()
+        let interaction = InteractionPrefs.shared
         peerWatchOnly = watchOnly
         localWatchOnly = watchOnly
         mediaPaused = toolsOnly
+        audioMuted = !interaction.audioEnabledDefault
+        clipboardEnabled = !watchOnly && interaction.clipboardEnabledDefault
         stillRefinementEnabled = PrefsStore.shared.stillRefinementEnabled
         targetDeviceID = deviceID
         sessionID = id
@@ -504,16 +646,25 @@ final class SessionService {
             state = .ended(reason: uiErr.message.isEmpty ? uiErr.title : uiErr.message)
             return
         }
+        let interaction = InteractionPrefs.shared
         peerWatchOnly = watchOnly
         localWatchOnly = watchOnly
         mediaPaused = toolsOnly
+        audioMuted = !interaction.audioEnabledDefault
+        clipboardEnabled = !watchOnly && interaction.clipboardEnabledDefault
         stillRefinementEnabled = PrefsStore.shared.stillRefinementEnabled
         targetDeviceID = deviceID
         var payload: [String: Any] = [
             "connect_addr": connectAddr,
             "watch_only": watchOnly,
+            // 显式传 0×0 交由被控端按当前原生/HiDPI 物理屏幕协商
+            "width": 0,
+            "height": 0,
             "fps": PrefsStore.shared.effectiveFps,
             "bitrate_bps": PrefsStore.shared.effectiveBitrateBps,
+            "prefer_hardware_decode": true,
+            "clipboard_enabled": !watchOnly && interaction.clipboardEnabledDefault,
+            "audio_enabled": !toolsOnly && interaction.audioEnabledDefault,
             "tools_only": toolsOnly,
         ]
         if let password, !password.isEmpty {
@@ -587,12 +738,19 @@ final class SessionService {
         hostScreenLocked = false
         hostCaptureSuspended = false
         mouseMode = "smart"
+        cursorShape = nil
+        cursorImageCache.removeAll()
+        cursorCacheOrder.removeAll()
         terminalLockState = nil
         lastTerminalUnlockResult = nil
         virtualDisplayError = nil
         toolPermissions = .allAllowed
         endedUiError = nil
         endedRecoverable = false
+        wasPreempted = false
+        wasBusyControlled = false
+        disconnectedAutoReconnectEligible = nil
+        lastAutoBitrateSentBps = 0
         lastToolDeniedError = nil
         hud = nil
         negotiatedAt = nil
@@ -673,7 +831,47 @@ final class SessionService {
         return 0
     }
 
-    private func applyUpdate(_ update: [String: Any]) {
+    /// 当前会话最新传输通道原始标识（优先采用 1 秒 HUD 快照，首秒未到达前回退至 `Negotiated` 通道名）。
+    var activeTransport: String? {
+        if let hudTransport = (hud?["transport"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hudTransport.isEmpty {
+            return hudTransport
+        }
+        if case .negotiated(_, _, _, _, let transport) = state {
+            let trimmed = transport.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return nil
+    }
+
+    /// 归一化 Route C 四阶传输通道展示文案（`UDP LAN` / `UDP P2P` / `TCP P2P` / `TCP Relay`；安全盾模式下中继展示为 `mTLS Relay`）。
+    nonisolated static func formatTransportBadge(_ raw: String?, forSecurityShield: Bool = false) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        let lower = trimmed.lowercased()
+        if trimmed == "TCP Relay" || trimmed == "Relay" || lower == "tcp_relay" || lower == "tcp-relay" || lower == "mtls relay" {
+            return forSecurityShield ? "mTLS Relay" : "TCP Relay"
+        }
+        if lower == "tcp p2p" || lower == "tcp_p2p" || lower == "tcp-p2p" {
+            return "TCP P2P"
+        }
+        if lower == "udp p2p" || lower == "udp_p2p" || lower == "udp-p2p" {
+            return "UDP P2P"
+        }
+        if lower == "udp lan" || lower == "udp_lan" || lower == "udp-lan" {
+            return "UDP LAN"
+        }
+        return trimmed
+    }
+
+    /// 判断传输通道是否属于点对点/局域网直连（`UDP LAN` / `UDP P2P` / `TCP P2P` 均为 `true`，中继为 `false`）。
+    nonisolated static func isDirectTransport(_ raw: String?) -> Bool {
+        guard let badge = formatTransportBadge(raw, forSecurityShield: true) else { return false }
+        return badge != "mTLS Relay"
+    }
+
+    func applyUpdate(_ update: [String: Any]) {
         guard let kind = update["kind"] as? String else { return }
         let data = update["data"] as? [String: Any]
         switch kind {
@@ -682,6 +880,9 @@ final class SessionService {
         case "negotiated":
             endedRecoverable = false
             endedUiError = nil
+            wasPreempted = false
+            wasBusyControlled = false
+            disconnectedAutoReconnectEligible = nil
             if data?["watch_only"] as? Bool == true {
                 peerWatchOnly = true
                 localWatchOnly = true
@@ -714,10 +915,14 @@ final class SessionService {
                 backend: data?["backend"] as? String ?? "",
                 transport: data?["transport"] as? String ?? ""
             )
+            DebugLogStore.shared.recordClientEvent(
+                "negotiated width=\(width) height=\(height) fps=\(negotiatedFps) transport=\(activeTransport ?? "-") mtls=\(mutuallyAuthenticated == true)"
+            )
             if !effectiveWatchOnly, let id = sessionID {
                 ToolService.shared.start(sessionID: id)
                 PortMapStore.shared.restorePersistedRulesIfNeeded(sessionID: id, deviceID: targetDeviceID)
             }
+            syncAutoBitrateIfNeeded()
             // 核心库握手后默认自动尝试切 HEVC；若用户显式偏好 H.264 兼容，立即覆盖回 H.264。
             let desiredCodec = userSelectedCodec ?? PrefsStore.shared.preferredCodec
             if !effectiveWatchOnly, !mediaPaused, !didAutoAlignCodec, desiredCodec == .h264 {
@@ -726,9 +931,18 @@ final class SessionService {
             }
         case "hud":
             hud = data
+            if let data {
+                DebugLogStore.shared.recordHudSample(
+                    hud: data,
+                    negotiatedFps: display?.fps ?? negotiatedFps,
+                    codec: activeCodec,
+                    fallbackTransport: activeTransport
+                )
+            }
         case "display_config":
             if let data, let decoded = DisplayConfig.decode(from: data) {
                 display = decoded
+                syncAutoBitrateIfNeeded()
             }
         case "displays_state":
             if let data, let decoded = DisplaysState.decode(from: data) {
@@ -760,6 +974,10 @@ final class SessionService {
             if let m = data?["mode"] as? String, !m.isEmpty {
                 mouseMode = m
             }
+        case "cursor_shape_state":
+            if let data {
+                cursorShape = decodeCursorShapeState(from: data)
+            }
         case "reconnecting":
             let att = (data?["attempt"] as? NSNumber)?.intValue ?? 1
             let maxAtt = (data?["max_attempts"] as? NSNumber)?.intValue ?? 8
@@ -786,6 +1004,7 @@ final class SessionService {
             }()
             state = .negotiated(width: w, height: h, fps: fps, backend: backend, transport: currentTransport)
             if !audioMuted { setPlaybackActive(true) }
+            syncAutoBitrateIfNeeded()
         case "terminal_lock_state":
             if let data {
                 terminalLockState = TerminalLockState.decode(from: data)
@@ -832,26 +1051,111 @@ final class SessionService {
                 ToolService.shared.handleFileTransferRevoked(uiError: uiErr)
             }
             RCErrorCenter.shared.present(uiErr)
+        case "disconnected":
+            let preempted = data?["preempted"] as? Bool ?? false
+            let busyControlled = data?["busy_controlled"] as? Bool ?? false
+            wasPreempted = preempted
+            wasBusyControlled = busyControlled
+            if let autoEligible = data?["auto_reconnect_eligible"] as? Bool {
+                disconnectedAutoReconnectEligible = autoEligible
+            } else if preempted || busyControlled {
+                disconnectedAutoReconnectEligible = false
+            }
+            if let uiErr = RCUiErrorCodec.decode(from: data?["ui_error"] as? [String: Any]) {
+                endedUiError = uiErr
+            }
         case "ended":
             let rawReason = data?["reason"] as? String ?? ""
             let recoverableFlag = data?["recoverable"] as? Bool ?? false
+            let fallbackCode: String = if wasPreempted {
+                RCErrorCodes.sessionPreempted
+            } else if wasBusyControlled {
+                RCErrorCodes.signalTargetInSession
+            } else {
+                RCErrorCodes.sessionDisconnected
+            }
             let uiErr = RCUiErrorCodec.decode(from: data?["ui_error"] as? [String: Any])
+                ?? endedUiError
                 ?? CoreClient.resolveUiError(
-                    code: RCErrorCodes.sessionDisconnected,
+                    code: fallbackCode,
                     detail: rawReason.isEmpty ? nil : rawReason
                 )
             endedUiError = uiErr
-            // 鉴权/证书/权限拒绝一律不可盲目自动重连（遵守 §4.1 不误降级/不死循环红线）
-            let nonRecoverablePrefix = uiErr.code.hasPrefix("auth.")
-                || uiErr.code.hasPrefix("pki.")
-                || uiErr.code == RCErrorCodes.proxyConfigConflict
-                || uiErr.code == RCErrorCodes.accountDisabled
-            endedRecoverable = recoverableFlag && !nonRecoverablePrefix
+            if uiErr.code == RCErrorCodes.sessionPreempted { wasPreempted = true }
+            if uiErr.code == RCErrorCodes.signalTargetInSession { wasBusyControlled = true }
+            // 鉴权/证书/权限拒绝/被接管/目标被控中一律禁止静默自动重连（防抢占风暴与死循环）
+            let autoAllowedByDisconnect = disconnectedAutoReconnectEligible ?? true
+            endedRecoverable = recoverableFlag
+                && autoAllowedByDisconnect
+                && !wasPreempted
+                && !wasBusyControlled
+                && !RCUiErrorCodec.isNonAutoReconnectError(uiErr)
             let displayReason = uiErr.message.isEmpty ? (rawReason.isEmpty ? uiErr.title : rawReason) : uiErr.message
+            DebugLogStore.shared.recordClientEvent(
+                "ended code=\(uiErr.code) recoverable=\(endedRecoverable) preempted=\(wasPreempted) busy=\(wasBusyControlled)"
+            )
             state = .ended(reason: displayReason)
         default:
             break
         }
+    }
+
+    private func decodeCursorShapeState(from dict: [String: Any]) -> CursorShape {
+        let visible = dict["visible"] as? Bool ?? true
+        let hasCustomShape = dict["has_custom_shape"] as? Bool ?? false
+        let shapeID = (dict["shape_id"] as? NSNumber)?.uint64Value ?? 0
+        let w = (dict["width"] as? NSNumber)?.intValue ?? 0
+        let h = (dict["height"] as? NSNumber)?.intValue ?? 0
+        let hx = (dict["hotspot_x"] as? NSNumber ?? dict["hotspotX"] as? NSNumber)?.intValue ?? 0
+        let hy = (dict["hotspot_y"] as? NSNumber ?? dict["hotspotY"] as? NSNumber)?.intValue ?? 0
+        let rawScalePct = (dict["scale_pct"] as? NSNumber ?? dict["scalePct"] as? NSNumber)?.intValue ?? 0
+        let scalePct = (50...800).contains(rawScalePct) ? rawScalePct : 0
+
+        guard hasCustomShape, shapeID != 0, w > 0, h > 0 else {
+            return CursorShape(
+                visible: visible,
+                hasCustomShape: false,
+                shapeID: 0,
+                width: 0,
+                height: 0,
+                hotspotX: 0,
+                hotspotY: 0,
+                scalePct: 0,
+                image: nil
+            )
+        }
+
+        let cacheKey = CursorCacheKey(shapeID: shapeID, scalePct: scalePct)
+        let resolvedImage: CGImage?
+        if let b64 = (dict["rgba_b64"] as? String ?? dict["rgbaB64"] as? String), !b64.isEmpty,
+           let decoded = CursorShape.decodeRGBA8Image(base64: b64, width: w, height: h) {
+            cacheCursorImage(decoded, for: cacheKey)
+            resolvedImage = decoded
+        } else {
+            resolvedImage = cursorImageCache[cacheKey]
+        }
+
+        return CursorShape(
+            visible: visible,
+            hasCustomShape: resolvedImage != nil,
+            shapeID: resolvedImage != nil ? shapeID : 0,
+            width: w,
+            height: h,
+            hotspotX: min(max(hx, 0), max(0, w - 1)),
+            hotspotY: min(max(hy, 0), max(0, h - 1)),
+            scalePct: resolvedImage != nil ? scalePct : 0,
+            image: resolvedImage
+        )
+    }
+
+    private func cacheCursorImage(_ image: CGImage, for key: CursorCacheKey) {
+        cursorCacheOrder.removeAll { $0 == key }
+        if cursorCacheOrder.count >= Self.maxCursorShapeCache, let oldest = cursorCacheOrder.first {
+            cursorCacheOrder.removeFirst()
+            cursorImageCache.removeValue(forKey: oldest)
+        }
+        cursorCacheOrder.append(key)
+        cursorImageCache[key] = image
     }
 
     func applyToolPermissions(_ perms: ToolPermissions) {
@@ -1242,37 +1546,51 @@ final class SessionService {
         await sendExtendedControlCommand(["type": "cancel_remote_update"])
     }
 
-    /// 通过重申当前视频流参数或目标码率触发远端编码器重配并立即下发关键帧(恢复花屏/前后台切换卡帧)。
+    /// 向被控端请求立即编出关键帧（对应 core v0.2.16+ `SessionCommand::RequestIdr`，不触发采集/编码管线拆建，支持观看模式前后台恢复）。
     @discardableResult
     func requestIDR() -> Bool {
-        guard isConnected, !effectiveWatchOnly else { return false }
-        if let display, display.width > 0, display.height > 0 {
-            let targetFps = display.fps > 0 ? display.fps : PrefsStore.shared.effectiveFps
-            sendCommand([
-                "type": "set_stream_params",
-                "width": display.width,
-                "height": display.height,
-                "fps": targetFps,
-            ])
-            return true
-        }
-        if width > 0, height > 0 {
-            let targetFps = negotiatedFps > 0 ? negotiatedFps : PrefsStore.shared.effectiveFps
-            sendCommand([
-                "type": "set_stream_params",
-                "width": width,
-                "height": height,
-                "fps": targetFps,
-            ])
-            return true
-        }
-        sendCommand(["type": "set_bitrate", "bps": PrefsStore.shared.effectiveBitrateBps])
+        guard isConnected, !mediaPaused else { return false }
+        sendCommand(["type": "request_idr"])
         return true
     }
 
     func setBitrate(_ bps: Int) {
-        guard isConnected, !effectiveWatchOnly else { return }
+        guard isConnected, !effectiveWatchOnly, bps > 0 else { return }
+        lastAutoBitrateSentBps = 0
         sendCommand(["type": "set_bitrate", "bps": bps])
+    }
+
+    /// 切换画质档位：自动档按当前流分辨率与帧率动态校准（10M–36M），固定/自定义档下发手动码率上限。
+    func applyQualityPreset(_ preset: PrefsStore.QualityPreset) {
+        guard isConnected, !effectiveWatchOnly else { return }
+        lastAutoBitrateSentBps = 0
+        if preset == .auto {
+            syncAutoBitrateIfNeeded()
+        } else {
+            setBitrate(PrefsStore.shared.effectiveBitrateBps)
+        }
+    }
+
+    private func syncAutoBitrateIfNeeded() {
+        let prefs = PrefsStore.shared
+        guard prefs.qualityPreset == .auto,
+              isConnected,
+              !effectiveWatchOnly,
+              !mediaPaused else {
+            return
+        }
+        let streamW = display?.width ?? width
+        let streamH = display?.height ?? height
+        let streamFps = (display?.fps ?? negotiatedFps)
+        guard streamW > 0, streamH > 0 else { return }
+        let targetBps = PrefsStore.recommendedAutoBitrateBps(
+            width: streamW,
+            height: streamH,
+            fps: streamFps > 0 ? streamFps : prefs.effectiveFps
+        )
+        guard targetBps != lastAutoBitrateSentBps else { return }
+        lastAutoBitrateSentBps = targetBps
+        sendCommand(["type": "set_bitrate", "bps": targetBps])
     }
 
     func lockRemoteScreen() {
@@ -1312,16 +1630,33 @@ final class SessionService {
 
     func setStream(width: Int = 0, height: Int = 0, fps: Int = 0) {
         guard isConnected, !effectiveWatchOnly, let display else { return }
+        let isFpsOnly = (width == 0 && height == 0)
+        // 仅切换帧率时向核心层下发 (0, 0, fps)，完整保留远端当前 HiDPI / Retina 逻辑显示模式不被覆盖。
+        let wireW = isFpsOnly ? 0 : width
+        let wireH = isFpsOnly ? 0 : height
         let targetW = width > 0 ? width : display.width
         let targetH = height > 0 ? height : display.height
         let targetFps = fps > 0 ? fps : display.fps
-        let resValid = (width == 0 && height == 0)
+        let resValid = isFpsOnly
             || (width == display.width && height == display.height)
+            || (display.displayWidth > 0 && width == display.displayWidth && height == display.displayHeight)
             || display.presets.contains { $0.width == width && $0.height == height }
         guard resValid, (0...max(0, display.maxFps)).contains(fps) else { return }
-        sendCommand(["type": "set_stream_params", "width": targetW, "height": targetH, "fps": targetFps])
+        sendCommand(["type": "set_stream_params", "width": wireW, "height": wireH, "fps": targetFps])
+        let matchedPreset = display.presets.first { $0.width == width && $0.height == height }
+        let nextDisplayW = isFpsOnly ? display.displayWidth : (matchedPreset?.isHidpi == true ? width : 0)
+        let nextDisplayH = isFpsOnly ? display.displayHeight : (matchedPreset?.isHidpi == true ? height : 0)
+        let nextHidpi = isFpsOnly ? display.displayHidpi : (matchedPreset?.isHidpi ?? false)
         // 乐观更新本地选中状态，并保持音频通道处于激活/非静音态
-        self.display = display.updating(width: targetW, height: targetH, fps: targetFps)
+        self.display = display.updating(
+            width: targetW,
+            height: targetH,
+            fps: targetFps,
+            displayWidth: nextDisplayW,
+            displayHeight: nextDisplayH,
+            displayHidpi: nextHidpi
+        )
+        syncAutoBitrateIfNeeded()
         if !audioMuted {
             setPlaybackActive(true)
             sendCommand(["type": "set_audio_muted", "muted": false])

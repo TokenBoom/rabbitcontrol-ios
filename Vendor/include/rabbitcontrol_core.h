@@ -14,6 +14,10 @@ extern "C" {
 /// 返回核心库版本字符串。返回值由 Rust 侧分配,用后必须 `rc_string_free` 释放。
 char *rc_core_version(void);
 
+/// 立即更新当前进程的原生调试日志开关，适用于正在运行的会话。
+#define RC_HAS_DEBUG_LOG_SET_ENABLED 1
+void rc_debug_log_set_enabled(bool enabled);
+
 /// 返回核心库完整构建与协议版本元数据 JSON 字符串(camelCase 字段:
 /// coreVersion / gitCommit / buildTimestamp / sessionProtocolVersion /
 /// punchVersion / beaconVersion / abiVersion)。
@@ -171,6 +175,8 @@ char *rc_signal_request_wol(const char *target_device_id, uint32_t timeout_ms);
 /// 运行时未初始化或信令未启动时返回 "{}"。
 /// 返回值由 Rust 侧分配，用后必须 `rc_string_free` 释放。
 char *rc_signal_wol_capable_snapshot_json(void);
+/// connection_mode 接受 "auto"（默认）、"p2p_only"、"tcp_relay"。旧调用方的 force_relay=true 优先。
+#define RC_HAS_RUNTIME_CONNECTION_MODE 1
 char *rc_runtime_connect(const char *json);
 
 // ── 工具通道(文件/终端/端口映射;所有返回字符串均须 `rc_string_free` 释放)──

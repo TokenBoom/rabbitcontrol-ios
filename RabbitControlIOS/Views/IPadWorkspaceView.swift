@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// iPad 端顶层侧边栏工作台（`horizontalSizeClass == .regular` 时启用）。
+/// iPad 端顶层侧边栏工作台（`horizontalSizeClass == .regular && verticalSizeClass == .regular` 时启用）。
 ///
 /// 采用单层稳定的 `NavigationSplitView`：左侧常驻主导航与信令状态栏，右侧根据所选模块
 /// 切换「我的设备（主从双栏）」、「远程协助（双栏连接工作台）」与「我的（主从设置中心）」。

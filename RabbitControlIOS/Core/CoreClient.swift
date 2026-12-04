@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import RabbitControlCore
 @_exported import RabbitControlSpec
@@ -7,6 +8,18 @@ import RabbitControlCore
 /// 边界约定与 `crates/rc-mobile-ffi` 一致:过程式 C API,结构化数据走 JSON;
 /// Rust 侧返回的字符串必须经 `rc_string_free` 释放(由 `withRustString` 收口)。
 enum CoreClient {
+
+    private nonisolated static let sigpipeGuardInstalled: Bool = {
+        _ = Darwin.signal(SIGPIPE, SIG_IGN)
+        return true
+    }()
+
+    /// 屏蔽进程级 `SIGPIPE`（iOS 为 Swift `@main` 入口，Rust 标准库的 `reset_sigpipe` 不会自动执行；
+    /// 当后台挂起恢复或切网导致 `socket2` 创建的信令/中继/HTTP TCP 套接字对端已断开时，防止 `write` 触发 Signal 13 静默闪退）。
+    @discardableResult
+    nonisolated static func installProcessSignalGuards() -> Bool {
+        sigpipeGuardInstalled
+    }
 
     // MARK: - 基础与构建信息
 
@@ -96,6 +109,7 @@ enum CoreClient {
 
     /// 接管 Rust 侧分配的字符串:转 Swift String 后保证释放。
     nonisolated static func withRustString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {
+        _ = sigpipeGuardInstalled
         guard let ptr else { return nil }
         defer { rc_string_free(ptr) }
         return String(cString: ptr)
