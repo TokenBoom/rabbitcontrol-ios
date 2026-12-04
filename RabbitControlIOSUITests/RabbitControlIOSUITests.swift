@@ -149,6 +149,7 @@ final class RabbitControlIOSUITests: XCTestCase {
         app.buttons["tab.我的"].tap()
         capture("profile-page", app: app)
         app.buttons["profile.修改密码"].tap()
+        XCTAssertTrue(app.secureTextFields.firstMatch.waitForExistence(timeout: 5))
         XCTAssertEqual(app.secureTextFields.count, 3)
         XCTAssertFalse(app.buttons["确定"].isEnabled)
         app.buttons["取消"].tap()
@@ -166,7 +167,7 @@ final class RabbitControlIOSUITests: XCTestCase {
             controls.isHittable && !desktop.isHittable
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 8), .completed)
-        controls.tap()
+        controls.coordinate(withNormalizedOffset: CGVector(dx: 0.72, dy: 0.5)).tap()
         let end = app.buttons["结束远程协助"]
         XCTAssertTrue(end.waitForExistence(timeout: 5))
         XCTAssertTrue(end.isHittable)
