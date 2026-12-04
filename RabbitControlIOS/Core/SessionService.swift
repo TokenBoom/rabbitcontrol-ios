@@ -60,7 +60,7 @@ final class SessionService {
     private var playbackRetry: Task<Void, Never>?
     private let audioLog = Logger(subsystem: "com.rabbitcontrol.ios", category: "SessionAudio")
     private var nextAudioSample = ContinuousClock.now
-    private var previousAudioCounts: (input: Int, returned: Int, recoveries: Int)?
+    private var previousAudioCounts: [String: Int]?
     private var lastAudioState = ""
     private(set) var clipboardEnabled = false
     private(set) var receivedText: String?
@@ -1665,18 +1665,18 @@ final class SessionService {
         nextAudioSample = now + .seconds(4)
         guard let raw = CoreClient.withRustString(rc_apple_media_stats()),
               let json = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
-              let counts = json["audio"] as? [String: Int],
-              let input = counts["non_silent_frames"], let returned = counts["returned_buffers"],
-              let recoveries = counts["recoveries"] else { return }
-        defer { previousAudioCounts = (input, returned, recoveries) }
+              let counts = json["audio"] as? [String: Int] else { return }
+        defer { previousAudioCounts = counts }
         guard let old = previousAudioCounts else { return }
-        let incoming = input - old.input
-        let completed = returned - old.returned
+        func delta(_ key: String) -> Int { (counts[key] ?? 0) - (old[key] ?? 0) }
+        let incoming = delta("non_silent_frames"), completed = delta("returned_buffers")
+        let signal = delta("signal_buffers"), meters = delta("meter_reads"), audibleMeters = delta("meter_signal")
+        let gaps = delta("reprimes"), dropped = delta("dropped_samples"), recoveries = delta("recoveries")
         let state = incoming == 0 ? "no_nonsilent_input" : (completed == 0 ? "output_waiting" : "playing")
-        if state != lastAudioState || recoveries != old.recoveries || DebugLogStore.shared.isEnabled {
+        if state != lastAudioState || recoveries > 0 || gaps > 0 || DebugLogStore.shared.isEnabled {
             let session = AVAudioSession.sharedInstance()
             let route = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
-            audioLog.notice("state=\(state, privacy: .public) input=\(incoming) returned=\(completed) rebuilds=\(recoveries - old.recoveries) route=\(route, privacy: .public) volume=\(session.outputVolume)")
+            audioLog.notice("state=\(state, privacy: .public) input=\(incoming) returned=\(completed) pcm_signal=\(signal) meter_signal=\(audibleMeters)/\(meters) reprimes=\(gaps) dropped_samples=\(dropped) rebuilds=\(recoveries) route=\(route, privacy: .public) volume=\(session.outputVolume)")
             lastAudioState = state
         }
     }
@@ -1707,11 +1707,11 @@ final class SessionService {
                         self.suspendSystemOutput()
                     case AVAudioSession.mediaServicesWereResetNotification:
                         self.audioInterrupted = false
-                        self.resumeAudioIfNeeded()
+                        self.resumeAudioIfNeeded(rebuildOutput: true)
                     default:
                         if reason != AVAudioSession.RouteChangeReason.categoryChange.rawValue,
                            self.activeOutputPorts != self.currentOutputPorts {
-                            self.resumeAudioIfNeeded()
+                            self.resumeAudioIfNeeded(rebuildOutput: true)
                         }
                     }
                 }
@@ -1731,8 +1731,12 @@ final class SessionService {
         RCSetAudioOutputActive(false)
     }
 
-    func resumeAudioIfNeeded() {
+    func resumeAudioIfNeeded(rebuildOutput: Bool = false) {
         guard isConnected, !mediaPaused, !audioMuted, !audioInterrupted else { return }
+        if playbackActive && !rebuildOutput {
+            // Foregrounding an already-active stream must preserve samples queued for the speaker.
+            do { try AVAudioSession.sharedInstance().setActive(true); return } catch {}
+        }
         playbackActive = false
         setPlaybackActive(true)
     }

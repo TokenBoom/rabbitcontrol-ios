@@ -34,6 +34,13 @@ final class ToolService {
     private var terminalSerial = 0
     private var preferredCols: UInt16 = 80
     private var preferredRows: UInt16 = 24
+    // An open request can receive a different ID when the host already has persistent shells.
+    private enum PendingTerminalAction { case select, detach, close }
+    private struct PendingTerminal {
+        var input = ""
+        var action: PendingTerminalAction = .select
+    }
+    private var pendingTerminals: [PendingTerminal] = []
     private var pendingAutoOpenIfEmpty = false
     private var sessionListFallbackTask: Task<Void, Never>?
 
@@ -196,6 +203,7 @@ final class ToolService {
         if owner != sessionID {
             stop(clearSessionID: owner)
             owner = sessionID
+            pendingTerminals.removeAll()
             transfers = []; fileEntries = []; portmapRules = []; currentPath = "/"
             fileError = nil; fileUiError = nil; terminals = []; activeTermID = nil; terminalSerial = 0
             pendingAutoOpenIfEmpty = false; lastError = nil; lastUiError = nil
@@ -226,6 +234,7 @@ final class ToolService {
             cleanupAllStagedUploads()
             if owner == clearSessionID {
                 owner = nil
+                pendingTerminals.removeAll()
                 terminals = []
                 activeTermID = nil
                 terminalSerial = 0
@@ -262,6 +271,7 @@ final class ToolService {
         if let rows, rows > 0 { preferredRows = rows }
         lastError = nil
 
+        guard pendingTerminals.isEmpty else { return }
         let targetCols = preferredCols
         let targetRows = preferredRows
 
@@ -335,25 +345,9 @@ final class ToolService {
         preferredCols = c
         preferredRows = r
         let resp = Self.call(sessionID: sessionID, ["op": "terminal_open", "cols": c, "rows": r])
-        if let idNum = resp?["term_id"] as? NSNumber {
-            let id = idNum.uint32Value
-            if let existing = terminals.firstIndex(where: { $0.id == id }) {
-                terminals[existing].attached = true
-                terminals[existing].exited = false
-                terminals[existing].cols = c
-                terminals[existing].rows = r
-            } else {
-                terminalSerial += 1
-                terminals.append(TerminalTab(
-                    id: id,
-                    index: terminalSerial,
-                    cols: c,
-                    rows: r,
-                    attached: true,
-                    screen: TerminalScreenBuffer(cols: Int(c), rows: Int(r))
-                ))
-            }
-            activeTermID = id
+        if resp?["term_id"] is NSNumber {
+            pendingTerminals.append(PendingTerminal())
+            activeTermID = nil
         } else {
             let uiErr = Self.extractToolUiError(from: resp, fallbackCode: RCErrorCodes.toolTerminalFailed)
             lastUiError = uiErr
@@ -458,6 +452,9 @@ final class ToolService {
         sessionListFallbackTask?.cancel()
         pendingAutoOpenIfEmpty = false
         guard Self.canControl(sessionID) else { return }
+        for idx in pendingTerminals.indices where pendingTerminals[idx].action != .close {
+            pendingTerminals[idx].action = .detach
+        }
         var idsToDetach: [UInt32] = []
         for idx in terminals.indices where terminals[idx].attached && !terminals[idx].exited {
             terminals[idx].attached = false
@@ -483,7 +480,13 @@ final class ToolService {
     }
 
     @discardableResult func terminalInput(sessionID: UInt64, text: String) -> Bool {
-        guard let termID else { return false }
+        guard owner == sessionID, Self.canControl(sessionID) else { return false }
+        guard let termID else {
+            guard let idx = pendingTerminals.indices.last, pendingTerminals[idx].action == .select,
+                  pendingTerminals[idx].input.utf8.count + text.utf8.count <= 65_535 else { return false }
+            pendingTerminals[idx].input += text
+            return true
+        }
         return Self.call(sessionID: sessionID, ["op": "terminal_input", "term_id": termID, "text": text])?["ok"] as? Bool == true
     }
 
@@ -503,6 +506,7 @@ final class ToolService {
     }
 
     func terminalCloseAll(sessionID: UInt64) {
+        for idx in pendingTerminals.indices { pendingTerminals[idx].action = .close }
         for tab in terminals { _ = Self.call(sessionID: sessionID, ["op": "terminal_close", "term_id": tab.id]) }
         terminals = []
         activeTermID = nil
@@ -978,14 +982,16 @@ final class ToolService {
                     }
                 case "opened", "attached", "renamed":
                     guard let id = (ev["termId"] as? NSNumber)?.uint32Value else { continue }
+                    let pending = type == "opened" && !pendingTerminals.isEmpty ? pendingTerminals.removeFirst() : nil
                     if ev["ok"] as? Bool == false {
                         let error = Self.extractToolUiError(from: ev, fallbackCode: RCErrorCodes.toolTerminalFailed)
                         lastUiError = error
                         lastError = error.message.isEmpty ? error.title : error.message
-                        if type == "opened" {
-                            terminals.removeAll { $0.id == id }
-                            if activeTermID == id { activeTermID = terminals.first?.id }
-                        }
+                        if activeTermID == nil && pendingTerminals.isEmpty { activeTermID = terminals.first?.id }
+                        continue
+                    }
+                    if pending?.action == .close, let owner {
+                        _ = Self.call(sessionID: owner, ["op": "terminal_close", "term_id": id])
                         continue
                     }
                     let info = ev["session"] as? [String: Any] ?? ev
@@ -1000,7 +1006,20 @@ final class ToolService {
                         terminals.append(TerminalTab(id: id, index: terminalSerial, title: title, cwd: cwd,
                                                      cols: preferredCols, rows: preferredRows,
                                                      attached: info["attached"] as? Bool ?? true))
-                        if activeTermID == nil { activeTermID = id }
+                    }
+                    if let pending, let owner {
+                        if pending.action == .detach {
+                            _ = Self.call(sessionID: owner, ["op": "terminal_detach", "term_id": id])
+                            if let index = terminals.firstIndex(where: { $0.id == id }) { terminals[index].attached = false }
+                        } else {
+                            if pendingTerminals.isEmpty && activeTermID == nil { activeTermID = id }
+                            if !pending.input.isEmpty {
+                                _ = Self.call(sessionID: owner, ["op": "terminal_input", "term_id": id, "text": pending.input])
+                            }
+                            terminalResizeAsync(sessionID: owner, termID: id, cols: preferredCols, rows: preferredRows)
+                        }
+                    } else if type != "renamed" && activeTermID == nil && pendingTerminals.isEmpty {
+                        activeTermID = id
                     }
                 case "output":
                     guard let id = (ev["termId"] as? NSNumber)?.uint32Value else { continue }

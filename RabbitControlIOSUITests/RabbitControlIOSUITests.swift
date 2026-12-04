@@ -158,8 +158,15 @@ final class RabbitControlIOSUITests: XCTestCase {
     @MainActor func testEndFromControlHubReturnsToDevice() {
         let app = launch()
         app.buttons["device.mac-mini"].tap()
-        app.buttons["detail.enterDesktop"].tap()
-        app.buttons["session.controlCenter"].tap()
+        let desktop = app.buttons["detail.enterDesktop"]
+        desktop.tap()
+        let controls = app.buttons["session.controlCenter"]
+        XCTAssertTrue(controls.waitForExistence(timeout: 8))
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            controls.isHittable && !desktop.isHittable
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 8), .completed)
+        controls.tap()
         let end = app.buttons["结束远程协助"]
         XCTAssertTrue(end.waitForExistence(timeout: 5))
         XCTAssertTrue(end.isHittable)

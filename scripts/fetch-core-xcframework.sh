@@ -47,8 +47,8 @@ ARCHIVE_NAME="RabbitControlCore.xcframework.tar.gz"
 CHECKSUM_NAME="${ARCHIVE_NAME}.sha256"
 META_NAME="platform-ios.json"
 
-PINNED_ARCHIVE="$VENDOR_DIR/Packages/core-0.2.53-mobile.2.xcframework.tar.gz"
-PINNED_SHA="6b907bfea864a51e19841610ddf0ca2dd7c8d16339cb61841a84dfc56b11c90f"
+PINNED_ARCHIVE="$VENDOR_DIR/Packages/core-0.2.53-mobile.3.xcframework.tar.gz"
+PINNED_SHA="a91343ac2119347bd4768f2db115f8673e1616e49d387ba0057b8c91465d7b5a"
 if [[ -z "$LOCAL_ARCHIVE" && -z "${RC_CORE_TAG:-}" && -z "${RC_CORE_REPO:-}" ]]; then
     LOCAL_ARCHIVE="$PINNED_ARCHIVE"
 fi

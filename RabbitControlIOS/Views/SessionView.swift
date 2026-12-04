@@ -15,6 +15,7 @@ struct SessionView: View {
     @State private var hubTool: DeviceDetailView.QuickTool?
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var startedAt = Date.now
     @State private var showControlHub = false
     @State private var hubDetent: PresentationDetent = .fraction(0.64)
@@ -133,9 +134,7 @@ struct SessionView: View {
                     .onChange(of: keyboardBarExpanded) { InteractionPrefs.shared.keyboardBarVisible = keyboardBarExpanded }
                 }
             }
-            .overlay(alignment: inputPrefs.controlsLeading ? .topLeading : .topTrailing) {
-                floatingControlOverlay
-            }
+            .overlay(alignment: .top) { sessionTopBar }
 
             if usesSideInspector && showControlHub {
                 SessionInspectorPanel(
@@ -487,136 +486,155 @@ struct SessionView: View {
 
     // MARK: - 顶部悬浮控制胶囊与遥测
 
-    private var floatingControlOverlay: some View {
-        let isLandscape = verticalClass == .compact
-        let barHeight: CGFloat = isLandscape ? 34 : 40
-        return VStack(alignment: inputPrefs.controlsLeading ? .leading : .trailing, spacing: isLandscape ? 5 : 8) {
-            if controlsCollapsed {
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(.easeOut(duration: 0.18)) { controlsCollapsed = false }
-                } label: {
-                    RabbitIcon(.settings, size: isLandscape ? 16 : 18)
-                        .foregroundStyle(.white)
-                        .frame(width: barHeight, height: barHeight)
-                        .background(RCColor.hudBg, in: Circle())
-                        .overlay {
-                            Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1)
-                        }
-                        .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
+    private var sessionTopBar: some View {
+        let wide = viewportSize.width > viewportSize.height && stageWidth >= 600 && !dynamicTypeSize.isAccessibilitySize
+        let leading = inputPrefs.controlsLeading
+        return Group {
+            if wide {
+                HStack(alignment: .top, spacing: 10) {
+                    if leading { floatingControls.fixedSize() } else { sessionStatistics(inline: true) }
+                    Spacer(minLength: 0)
+                    if leading { sessionStatistics(inline: true) } else { floatingControls.fixedSize() }
                 }
-                .accessibilityLabel("展开会话控制栏")
-                .accessibilityIdentifier("session.expandControls")
             } else {
-                HStack(spacing: 6) {
-                    if zoomPan.isZoomed && inputPrefs.controlsLeading == false {
-                        zoomResetChip(height: barHeight, compact: isLandscape)
-                    }
-
-                    HStack(spacing: 0) {
-                        Button {
-                            if session.isConnected { confirmExit = true } else {
-                                cancelAutoReconnect()
-                                dismiss()
-                            }
-                        } label: {
-                            RabbitIcon(.close, size: isLandscape ? 15 : 17)
-                                .frame(width: barHeight, height: barHeight)
-                        }
-                        .accessibilityLabel("退出远程协助")
-                        .accessibilityIdentifier("session.exit")
-
-                        pillDivider
-
-                        if (session.isConnected || AuthService.uiTestingMock) && !watchMode {
-                            Button {
-                                toggleQuickTouchMode()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    RabbitIcon(inputPrefs.touchMode == .trackpad ? .mouse : .cursor, size: isLandscape ? 13 : 15)
-                                    Text(inputPrefs.touchMode == .trackpad ? "触控板" : "直触")
-                                }
-                                .padding(.horizontal, isLandscape ? 8 : 10)
-                                .frame(minHeight: barHeight)
-                            }
-                            .accessibilityLabel("切换触控模式，当前为\(inputPrefs.touchMode.label)")
-                            .accessibilityIdentifier("session.quickTouchMode")
-
-                            pillDivider
-                        }
-
-                        Button {
-                            session.releasePressedInput()
-                            if usesSideInspector && showControlHub {
-                                withAnimation(.snappy(duration: 0.22)) { showControlHub = false }
-                            } else {
-                                hubTool = nil
-                                hubDetent = .fraction(0.64)
-                                withAnimation(.snappy(duration: 0.22)) { showControlHub = true }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                RabbitIcon(watchMode ? .eye : .settings, size: isLandscape ? 14 : 16)
-                                    .foregroundStyle(
-                                        (usesSideInspector && showControlHub)
-                                            ? RCColor.accent
-                                            : (watchMode ? Color(hex: 0x8AB4FF) : .white)
-                                    )
-                                Text(watchMode ? "观看" : "控制")
-                            }
-                            .padding(.horizontal, isLandscape ? 8 : 10)
-                            .frame(minHeight: barHeight)
-                        }
-                        .accessibilityIdentifier("session.controlCenter")
-
-                        pillDivider
-
-                        Button {
-                            withAnimation(.easeOut(duration: 0.18)) { controlsCollapsed = true }
-                        } label: {
-                            RabbitIcon(.chevronUp, size: 13)
-                                .frame(width: isLandscape ? 28 : 34, height: barHeight)
-                        }
-                        .accessibilityLabel("收起会话控制栏")
-                        .accessibilityIdentifier("session.collapseControls")
-                    }
-                    .font(isLandscape ? .caption.bold() : .subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .background(RCColor.hudBg, in: Capsule())
-                    .overlay {
-                        Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1)
-                    }
-                    .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
-
-                    if zoomPan.isZoomed && inputPrefs.controlsLeading {
-                        zoomResetChip(height: barHeight, compact: isLandscape)
-                    }
-                }
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 28)
-                        .onEnded { value in
-                            if value.translation.width < -36, !inputPrefs.controlsLeading {
-                                withAnimation(.spring(duration: 0.25)) { inputPrefs.controlsLeading = true }
-                            } else if value.translation.width > 36, inputPrefs.controlsLeading {
-                                withAnimation(.spring(duration: 0.25)) { inputPrefs.controlsLeading = false }
-                            }
-                        }
-                )
-
-                if PrefsStore.shared.showHUD && session.isConnected {
-                    SessionHUD(
-                        startedAt: startedAt,
-                        hud: session.hud,
-                        codec: session.activeCodec,
-                        fallbackTransport: session.activeTransport
-                    )
-                        .allowsHitTesting(false)
+                VStack(alignment: .leading, spacing: 6) {
+                    floatingControls.frame(maxWidth: .infinity, alignment: leading ? .leading : .trailing)
+                    sessionStatistics(inline: false)
                 }
             }
         }
         .opacity(inputPrefs.hudAlpha)
-        .safeAreaPadding(.top, isLandscape ? 6 : 8)
-        .safeAreaPadding(.horizontal, isLandscape ? 14 : 12)
+        .safeAreaPadding(.top, verticalClass == .compact ? 6 : 8)
+        .safeAreaPadding(.horizontal, wide ? 14 : 12)
+    }
+
+    @ViewBuilder private func sessionStatistics(inline: Bool) -> some View {
+        if prefs.showHUD && session.isConnected && !controlsCollapsed {
+            SessionHUD(startedAt: startedAt, hud: session.hud, codec: session.activeCodec,
+                       fallbackTransport: session.activeTransport, inline: inline)
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder private var floatingControls: some View {
+        let isLandscape = verticalClass == .compact
+        let barHeight: CGFloat = isLandscape ? 34 : 40
+        if controlsCollapsed {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.easeOut(duration: 0.18)) { controlsCollapsed = false }
+            } label: {
+                RabbitIcon(.settings, size: isLandscape ? 16 : 18)
+                    .foregroundStyle(.white)
+                    .frame(width: barHeight, height: barHeight)
+                    .background(RCColor.hudBg, in: Circle())
+                    .overlay {
+                        Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1)
+                    }
+                    .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
+            }
+            .accessibilityLabel("展开会话控制栏")
+            .accessibilityIdentifier("session.expandControls")
+        } else {
+            HStack(spacing: 6) {
+                if zoomPan.isZoomed && inputPrefs.controlsLeading == false {
+                    zoomResetChip(height: barHeight, compact: isLandscape)
+                }
+
+                HStack(spacing: 0) {
+                    Button {
+                        if session.isConnected { confirmExit = true } else {
+                            cancelAutoReconnect()
+                            dismiss()
+                        }
+                    } label: {
+                        RabbitIcon(.close, size: isLandscape ? 15 : 17)
+                            .frame(width: barHeight, height: barHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("退出远程协助")
+                    .accessibilityIdentifier("session.exit")
+
+                    pillDivider
+
+                    if (session.isConnected || AuthService.uiTestingMock) && !watchMode {
+                        Button {
+                            toggleQuickTouchMode()
+                        } label: {
+                            HStack(spacing: 4) {
+                                RabbitIcon(inputPrefs.touchMode == .trackpad ? .mouse : .cursor, size: isLandscape ? 13 : 15)
+                                Text(inputPrefs.touchMode == .trackpad ? "触控板" : "直触")
+                            }
+                            .padding(.horizontal, isLandscape ? 8 : 10)
+                            .frame(minHeight: barHeight)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("切换触控模式，当前为\(inputPrefs.touchMode.label)")
+                        .accessibilityIdentifier("session.quickTouchMode")
+
+                        pillDivider
+                    }
+
+                    Button {
+                        session.releasePressedInput()
+                        if usesSideInspector && showControlHub {
+                            withAnimation(.snappy(duration: 0.22)) { showControlHub = false }
+                        } else {
+                            hubTool = nil
+                            hubDetent = .fraction(0.64)
+                            withAnimation(.snappy(duration: 0.22)) { showControlHub = true }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            RabbitIcon(watchMode ? .eye : .settings, size: isLandscape ? 14 : 16)
+                                .foregroundStyle(
+                                    (usesSideInspector && showControlHub)
+                                        ? RCColor.accent
+                                        : (watchMode ? Color(hex: 0x8AB4FF) : .white)
+                                )
+                            Text(watchMode ? "观看" : "控制")
+                        }
+                        .padding(.horizontal, isLandscape ? 8 : 10)
+                        .frame(minHeight: barHeight)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("session.controlCenter")
+
+                    pillDivider
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) { controlsCollapsed = true }
+                    } label: {
+                        RabbitIcon(.chevronUp, size: 13)
+                            .frame(width: isLandscape ? 28 : 34, height: barHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("收起会话控制栏")
+                    .accessibilityIdentifier("session.collapseControls")
+                }
+                .font(isLandscape ? .caption.bold() : .subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .background(RCColor.hudBg, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1)
+                }
+                .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+
+                if zoomPan.isZoomed && inputPrefs.controlsLeading {
+                    zoomResetChip(height: barHeight, compact: isLandscape)
+                }
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 28)
+                    .onEnded { value in
+                        if value.translation.width < -36, !inputPrefs.controlsLeading {
+                            withAnimation(.spring(duration: 0.25)) { inputPrefs.controlsLeading = true }
+                        } else if value.translation.width > 36, inputPrefs.controlsLeading {
+                            withAnimation(.spring(duration: 0.25)) { inputPrefs.controlsLeading = false }
+                        }
+                    }
+            )
+        }
     }
 
     private var pillDivider: some View {
@@ -1053,6 +1071,7 @@ struct SessionHUD: View {
     var hud: [String: Any]?
     var codec: VideoCodec? = nil
     var fallbackTransport: String? = nil
+    var inline = false
 
     static func formatBitrate(_ kbps: Double?) -> String {
         guard let kbps else { return "—" }
@@ -1126,59 +1145,54 @@ struct SessionHUD: View {
 
     var body: some View {
         let quality = Self.evaluateSignal(rttMs: rttNumber, lossPct: lossNumber)
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(quality.color)
-                    .frame(width: 7, height: 7)
-                TimelineView(.periodic(from: startedAt, by: 1)) { context in
-                    Text(elapsed(at: context.date))
-                        .foregroundStyle(.white)
-                        .fontWeight(.semibold)
-                }
-                Text("·").foregroundStyle(.white.opacity(0.35))
-                Text(transportLabel)
-                    .foregroundStyle(isDirectLink ? Color(hex: 0x6EE7B7) : Color(hex: 0x8AB4FF))
-                if let codec {
-                    Text("·").foregroundStyle(.white.opacity(0.35))
-                    Text(codec.shortLabel)
-                        .foregroundStyle((codec == .av1 || codec == .hevc) ? Color(hex: 0x6EE7B7) : Color(hex: 0xB8B8BE))
-                }
-                if resolutionLabel != "—" {
-                    Text("·").foregroundStyle(.white.opacity(0.35))
-                    Text(resolutionLabel)
-                        .foregroundStyle(Color(hex: 0xB8B8BE))
-                }
-            }
-
-            HStack(spacing: 6) {
-                Text("\(fmt(hud?["fps"], digits: 0)) fps")
-                Text("·").foregroundStyle(.white.opacity(0.3))
-                Text(Self.formatBitrate(bitrateNumber))
-                Text("·").foregroundStyle(.white.opacity(0.3))
-                Text("\(fmt(hud?["rtt_ms"], digits: 0)) ms")
-                if let frameText = Self.formatFrameTime(frameMsNumber) {
-                    Text("·").foregroundStyle(.white.opacity(0.3))
-                    Text(frameText)
-                }
-                if let loss = lossNumber, loss > 0 {
-                    Text("·").foregroundStyle(.white.opacity(0.3))
-                    Text(String(format: "%.1f%% 丢包", loss))
-                        .foregroundStyle(loss >= 2.0 ? RCColor.danger : RCColor.warning)
-                }
-            }
-            .foregroundStyle(Color(hex: 0xAEAEB4))
+        let delay = "\(fmt(hud?["rtt_ms"], digits: 0)) ms"
+        let fps = "\(fmt(hud?["fps"], digits: 0)) fps"
+        let rate = Self.formatBitrate(bitrateNumber).replacingOccurrences(of: " ", with: " ")
+        let route = Text(verbatim: transportLabel.replacingOccurrences(of: " ", with: " "))
+            .foregroundStyle(isDirectLink ? Color(hex: 0x94E8BA) : Color(hex: 0xA9C7FF))
+        let primary = HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Circle().fill(quality.color).frame(width: 6, height: 6)
+                .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 1 }
+            Text("\(route)   \(delay)   \(fps)   \(rate)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
         }
-        .font(.system(size: 11, design: .monospaced))
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(RCColor.hudBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(.white.opacity(0.12), lineWidth: 1)
+        return TimelineView(.periodic(from: startedAt, by: 1)) { clock in
+            let details = [
+                resolutionLabel == "—" ? nil : resolutionLabel,
+                codec?.shortLabel,
+                Self.formatFrameTime(frameMsNumber),
+                lossNumber.flatMap { $0 > 0 ? String(format: "%.1f%% 丢包", $0) : nil },
+                elapsed(at: clock.date)
+            ].compactMap { $0 }
+            let detail = Text(verbatim: details.map { $0.replacingOccurrences(of: " ", with: " ") }
+                .joined(separator: "  ·  "))
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.82))
+            ViewThatFits(in: .horizontal) {
+                if inline {
+                    HStack(spacing: 9) {
+                        primary
+                        Rectangle().fill(.white.opacity(0.26)).frame(width: 1, height: 11)
+                        detail
+                    }.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 3) { primary; detail }
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .monospacedDigit()
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(RCColor.hudBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(.white.opacity(0.14), lineWidth: 1)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("连接统计")
+            .accessibilityValue(Text("\(transportLabel)，往返延迟 \(delay)，帧率 \(fps)，码率 \(rate)，\(details.joined(separator: "，"))"))
+            .accessibilityIdentifier("session.hud")
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("session.hud")
     }
 
     private func elapsed(at date: Date) -> String {

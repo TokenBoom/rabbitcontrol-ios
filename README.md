@@ -2,7 +2,7 @@
 
 RabbitControl iOS 是 macOS 的主控端，不提供 iPhone 整机被控服务。账号设备可通过九位码连接，也支持手动直连。仅观看会话不能发送键鼠或使用远程工具；设备预览来自本次运行收到的画面。UI 回归测试可显式使用 mock 数据。
 
-iOS 客户端适配 `rabbitcontrol-core v0.2.53`（`apple-media v0.2.47` 加本地移动桥接修订 `mobile.2`）。前台通过系统 Bonjour 发现同一局域网内的 `_rabbitcontrol._udp` 服务，内核按设备码从发现结果中选取 IPv4 和 IPv6 直连地址。首次使用请允许「本地网络」访问。
+iOS 客户端适配 `rabbitcontrol-core v0.2.53`（`apple-media v0.2.47` 加本地移动桥接修订 `mobile.3`）。前台通过系统 Bonjour 发现同一局域网内的 `_rabbitcontrol._udp` 服务，内核按设备码从发现结果中选取 IPv4 和 IPv6 直连地址。首次使用请允许「本地网络」访问。
 
 ## 仓库结构
 
