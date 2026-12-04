@@ -78,6 +78,7 @@ nonisolated enum ConnectionMode: String, CaseIterable, Codable, Hashable, Identi
     case tcpRelay = "tcp_relay"
 
     var id: String { rawValue }
+    var isSupportedByCore: Bool { self == .auto || RCSupportsRuntimeConnectionMode() }
 
     var label: String {
         switch self {

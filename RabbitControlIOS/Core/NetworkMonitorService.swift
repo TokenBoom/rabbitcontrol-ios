@@ -1,10 +1,11 @@
 import Foundation
 import Network
+import RabbitControlCore
 
 /// 系统网络路由/网卡/VPN 变更监听器（对齐 core v0.2.28+ / macOS `network_monitor`）。
 ///
 /// 当前台发生 Wi-Fi ↔ 蜂窝切网、热点切换、VPN/Fake-IP TUN 启停或断网恢复时：
-/// 1. 始终刷新/清空局域网多播发现表，并向在途会话发送 `probe_now` 加速死链或切网感知；
+/// 1. 刷新系统网卡快照和 Bonjour 发现表，并向在途会话发送 `probe_now` 加速死链或切网感知；
 /// 2. `online -> offline` 绝不触发信令重连或自动重连唤醒（防止对着无网路由空耗重试次数）；
 /// 3. `offline -> online` 绕过冷却窗立即触发信令重连与自动重连唤醒；
 /// 4. `online -> online`（网卡/IP/VPN 切换）按 3 秒冷却窗口合并防抖，抑制路由抖动风暴。
@@ -46,10 +47,33 @@ final class NetworkMonitorService {
 
     private init() {}
 
+    /// Apple 媒体桥接层按接口名称与索引补齐实时地址，并识别 VPN 和 Fake-IP TUN。
+    private nonisolated static func updateInterfaceSnapshot(_ path: NWPath) {
+        let interfaces = path.availableInterfaces.filter { $0.type != .loopback }
+        if path.status == .satisfied && interfaces.isEmpty {
+            rc_net_iface_clear_snapshot()
+            return
+        }
+        let snapshot: [[String: Any]] = path.status == .satisfied ? interfaces.map { interface in
+            var entry: [String: Any] = ["name": interface.name, "index": interface.index]
+            switch interface.type {
+            case .wifi, .wiredEthernet, .cellular: entry["kindHint"] = "physical"
+            default: break
+            }
+            return entry
+        } : []
+        guard let data = try? JSONSerialization.data(withJSONObject: snapshot),
+              String(decoding: data, as: UTF8.self).withCString({ rc_net_iface_set_snapshot_json($0) }) == 1 else {
+            rc_net_iface_clear_snapshot()
+            return
+        }
+    }
+
     func start() {
         guard !started, !AuthService.uiTestingMock else { return }
         started = true
         monitor.pathUpdateHandler = { [weak self] path in
+            Self.updateInterfaceSnapshot(path)
             let satisfied = path.status == .satisfied
             let usesOther = path.usesInterfaceType(.other)
             let kind: String
@@ -65,24 +89,27 @@ final class NetworkMonitorService {
                 kind = "none"
             }
             let routeAddrs = RuntimeService.activeRouteInterfaceFingerprint().joined(separator: ",")
-            let sig = "\(satisfied)|\(kind)|vpn=\(usesOther)|\(routeAddrs)"
+            let hasLANInterface = path.availableInterfaces.contains { $0.type == .wifi || $0.type == .wiredEthernet }
+            let hasLAN = satisfied && (kind == "wifi" || kind == "wired" || hasLANInterface)
+            let sig = "\(satisfied)|\(kind)|vpn=\(usesOther)|lan=\(hasLAN)|\(routeAddrs)"
             Task { @MainActor [weak self] in
-                self?.handlePathUpdate(satisfied: satisfied, kind: kind, signature: sig)
+                self?.handlePathUpdate(satisfied: satisfied, kind: kind, hasLAN: hasLAN, signature: sig)
             }
         }
         monitor.start(queue: monitorQueue)
     }
 
-    private func handlePathUpdate(satisfied: Bool, kind: String, signature: String) {
+    private func handlePathUpdate(satisfied: Bool, kind: String, hasLAN: Bool, signature: String) {
         isConnected = satisfied
         interfaceKind = kind
-        guard let previous = lastSignature else {
-            lastSignature = signature
+        let previous = lastSignature
+        guard previous != signature else { return }
+        lastSignature = signature
+        LANDiscoveryService.shared.restartForNetworkChange(hasLAN: hasLAN)
+        if previous == nil {
             lastSettledConnected = satisfied
             return
         }
-        guard previous != signature else { return }
-        lastSignature = signature
 
         debounceTask?.cancel()
         debounceTask = Task { @MainActor [weak self] in
@@ -92,9 +119,6 @@ final class NetworkMonitorService {
             let hadConnectivity = self.lastSettledConnected ?? true
             self.lastSettledConnected = satisfied
 
-            LANDiscoveryService.shared.restartForNetworkChange(
-                hasLAN: satisfied && (kind == "wifi" || kind == "wired")
-            )
             // 无论有网/断网均立即向活动会话发送快检探针，加速断网死链感知或切网探活
             SessionService.shared.probeNow()
             DebugLogStore.shared.recordClientEvent(

@@ -1016,7 +1016,6 @@ struct StandaloneToolSessionView: View {
                     targetID: compactTarget,
                     password: password,
                     watchOnly: false,
-                    lanDirectAddr: LANDiscoveryService.shared.directAddr(forDeviceID: compactTarget),
                     toolsOnly: true
                 )
                 guard !Task.isCancelled else {

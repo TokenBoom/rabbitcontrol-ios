@@ -3,11 +3,11 @@
 default:
     @just --list
 
-# 从 TokenBoom/rabbitcontrol-core Release 拉取最新预编译 xcframework（已是最新时自动跳过）
+# 安装 SHA-256 锁定的移动内核包（命中缓存时跳过解压）
 fetch-core:
     ./scripts/fetch-core-xcframework.sh
 
-# 强制重新拉取最新 Release xcframework 并同步 Vendor/include/ 头文件
+# 强制重新解压锁定的 xcframework 并同步 Vendor/include/ 头文件
 sync-core:
     ./scripts/fetch-core-xcframework.sh --force --sync-headers
 
@@ -15,7 +15,7 @@ sync-core:
 gen:
     xcodegen generate
 
-# 拉取最新内核 Release、生成工程并用 Xcode 打开
+# 安装锁定的内核、生成工程并用 Xcode 打开
 open: fetch-core gen
     open RabbitControlIOS.xcodeproj
 
@@ -41,7 +41,7 @@ spec-check:
 verify: spec-check build test
     @echo "✓ all checks passed"
 
-# 构建并安装启动到当前连接的 iPhone 真机（使用临时空 entitlements 绕过尚未获批的 Apple multicast 专项权限）
+# 构建并安装启动到当前连接的 iPhone 真机
 install team="XLH6BHWSX2": fetch-core gen
     #!/usr/bin/env bash
     set -euo pipefail
@@ -51,9 +51,6 @@ install team="XLH6BHWSX2": fetch-core gen
         echo "error: 未检测到已连接并配对的 iPhone 真机" >&2
         exit 1
     fi
-    TMP_ENT="$(mktemp -t rc-empty-ent).plist"
-    trap 'rm -f "$TMP_ENT"' EXIT
-    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' '<plist version="1.0"><dict/></plist>' > "$TMP_ENT"
     xcodebuild build \
         -project RabbitControlIOS.xcodeproj \
         -scheme RabbitControlIOS \
@@ -62,7 +59,6 @@ install team="XLH6BHWSX2": fetch-core gen
         -derivedDataPath DerivedData \
         DEVELOPMENT_TEAM="{{team}}" \
         CODE_SIGN_STYLE=Automatic \
-        CODE_SIGN_ENTITLEMENTS="$TMP_ENT" \
         ENABLE_DEBUG_DYLIB=NO \
         -allowProvisioningUpdates
     xcrun devicectl device install app --device "$CORE_ID" DerivedData/Build/Products/Debug-iphoneos/RabbitControlIOS.app
@@ -73,10 +69,8 @@ testflight team="XLH6BHWSX2": fetch-core
     #!/usr/bin/env bash
     set -euo pipefail
     if command -v xcodegen >/dev/null 2>&1; then xcodegen generate; fi
-    TMP_ENT="$(mktemp -t rc-tf-ent).plist"
     TMP_EXP="$(mktemp -t rc-tf-export).plist"
-    trap 'rm -f "$TMP_ENT" "$TMP_EXP"' EXIT
-    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' '<plist version="1.0"><dict/></plist>' > "$TMP_ENT"
+    trap 'rm -f "$TMP_EXP"' EXIT
     printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' '<plist version="1.0"><dict><key>method</key><string>app-store-connect</string><key>destination</key><string>upload</string><key>signingStyle</key><string>automatic</string><key>teamID</key><string>{{team}}</string><key>manageAppVersionAndBuildNumber</key><true/></dict></plist>' > "$TMP_EXP"
     rm -rf DerivedData/RabbitControlIOS.xcarchive DerivedData/TestFlightExport
     xcodebuild archive \
@@ -87,7 +81,6 @@ testflight team="XLH6BHWSX2": fetch-core
         -archivePath DerivedData/RabbitControlIOS.xcarchive \
         DEVELOPMENT_TEAM="{{team}}" \
         CODE_SIGN_STYLE=Automatic \
-        CODE_SIGN_ENTITLEMENTS="$TMP_ENT" \
         ENABLE_DEBUG_DYLIB=NO \
         -allowProvisioningUpdates
     xcodebuild -exportArchive \

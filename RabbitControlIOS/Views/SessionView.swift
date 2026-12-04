@@ -337,6 +337,7 @@ struct SessionView: View {
     }
 
     private func switchConnectionModeAndReconnect(_ newMode: ConnectionMode) {
+        guard newMode.isSupportedByCore else { return }
         prefs.connectionMode = newMode
         cancelAutoReconnect()
         session.close()
@@ -697,6 +698,7 @@ struct SessionView: View {
                                 )
                         }
                         .buttonStyle(.plain)
+                        .disabled(!item.isSupportedByCore)
                         .accessibilityIdentifier("session.connMode.\(item.rawValue)")
                     }
                 }
@@ -995,7 +997,6 @@ struct SessionView: View {
                     targetID: id,
                     password: password,
                     watchOnly: mode == .watch,
-                    lanDirectAddr: LANDiscoveryService.shared.directAddr(forDeviceID: id),
                     connectionMode: prefs.connectionMode
                 )
                 guard !Task.isCancelled else { SessionService.releaseSession(result.sessionID); return }

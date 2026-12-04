@@ -9,7 +9,7 @@ enum AssistTarget: Identifiable, Equatable {
     init?(_ input: String) {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let digits = text.replacingOccurrences(of: " ", with: "")
-        if digits.count == 9, digits.utf8.allSatisfy({ (48...57).contains($0) }) {
+        if CoreClient.isValidDeviceID(digits) {
             self = .account(digits)
             return
         }

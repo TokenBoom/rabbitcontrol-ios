@@ -19,6 +19,7 @@ struct SessionControlHub: View {
     @State private var input = InteractionPrefs.shared
     @State private var confirmExit = false
     @State private var confirmLock = false
+    @State private var confirmRemoteUpdate = false
     @State private var showFingerprintDetail = false
     @State private var isExecutingRemoteOp = false
     @State private var clipboardMessage: String?
@@ -96,6 +97,12 @@ struct SessionControlHub: View {
                         Button("完成") { dismiss() }
                     }
                 }
+            }
+            .confirmationDialog("升级这台被控设备？", isPresented: $confirmRemoteUpdate, titleVisibility: .visible) {
+                Button("检查并升级") { runRemoteOp { await session.triggerRemoteHostUpdate() } }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将检查适用于「\(device.name)」的官方版本。设备安装更新后会重新启动远控服务。")
             }
             .confirmationDialog("结束本次远程协助？", isPresented: $confirmExit, titleVisibility: .visible) {
                 Button("结束会话", role: .destructive, action: onExit)
@@ -198,6 +205,12 @@ struct SessionControlHub: View {
                                     )
                             }
                             Spacer(minLength: 0)
+                        }
+                        if let ip = session.localIP { LabeledContent("本机出口 IP", value: ip) }
+                        if let ip = session.remoteIP { LabeledContent("连接对端 IP", value: ip) }
+                        if let backend = session.display?.captureBackend { LabeledContent("屏幕采集", value: backend) }
+                        if let hardware = session.display?.encoderHardware {
+                            LabeledContent("视频编码", value: hardware ? "硬件编码" : "软件编码")
                         }
                         if let fp = session.peerCertFingerprint, !fp.isEmpty {
                             HStack(alignment: .top, spacing: 6) {
@@ -310,7 +323,7 @@ struct SessionControlHub: View {
                     )
                 ) {
                     ForEach(ConnectionMode.allCases) { item in
-                        Text(item.label).tag(item)
+                        Text(item.label).tag(item).disabled(!item.isSupportedByCore)
                     }
                 } label: {
                     Label("连接路由模式", rabbitIcon: .server)
@@ -700,7 +713,7 @@ struct SessionControlHub: View {
                 }
 
                 if hostInfo.isOwnerSession && hostInfo.updateCapable && !effectiveWatchOnly {
-                    if let progress = session.remoteUpdateStatus {
+                    if let progress = session.remoteUpdateStatus, progress.isInProgress {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Text("正在升级被控端：\(progress.message ?? progress.stage)")
@@ -718,11 +731,14 @@ struct SessionControlHub: View {
                             }
                             .font(.caption)
                         }
-                    } else if hostInfo.version != CoreClient.coreVersion {
+                    } else {
+                        if let progress = session.remoteUpdateStatus, let message = progress.error ?? progress.message {
+                            Text(message).font(.caption)
+                        }
                         Button {
-                            runRemoteOp { await session.triggerRemoteHostUpdate() }
+                            confirmRemoteUpdate = true
                         } label: {
-                            Label("升级被控端至最新版本", rabbitIcon: .download)
+                            Label("检查被控端更新", rabbitIcon: .download)
                         }
                         .disabled(!canControl || isExecutingRemoteOp)
                     }
@@ -788,7 +804,7 @@ struct SessionControlHub: View {
         if let err = session.virtualDisplayError, !err.isEmpty {
             Text("虚拟显示器异常：\(err)")
                 .foregroundStyle(RCColor.warning)
-        } else if let hint = display.advisory?.localizedHint {
+        } else if let hint = display.adaptiveHint ?? display.advisory?.localizedHint {
             Text(hint)
         } else if display.canUseAv1, (display.codec ?? .h264) != .av1 {
             Text("当前两端均支持 AV1 硬件编解码，切换后可在更低带宽下获得更清晰的桌面文字表现。")
@@ -833,10 +849,10 @@ struct SessionControlHub: View {
     @ViewBuilder
     private func resolutionMenu(display: SessionService.DisplayConfig) -> some View {
         let presets: [SessionService.DisplayConfig.Preset] = {
-            if display.width > 0, display.height > 0,
+            if let resolution = display.selectedResolution,
                !display.presets.contains(where: { display.matchesPreset($0) }) {
                 let current = SessionService.DisplayConfig.Preset(
-                    width: display.width, height: display.height,
+                    width: resolution.width, height: resolution.height,
                     label: "\(display.resolutionSummary)（当前）",
                     isHidpi: display.displayHidpi
                 )
@@ -880,12 +896,10 @@ struct SessionControlHub: View {
         }
     }
 
-    /// 帧率选项:30/60/90/120,封顶 120 与主机实际上限,始终包含当前值。
+    /// 包含被控端原生刷新率（如 75 或 165 Hz），裁去超出上限的档位。
     static func fpsOptions(display: SessionService.DisplayConfig) -> [Int] {
-        let cap = min(max(display.maxFps, display.fps), 120)
-        var list = [30, 60, 90, 120].filter { $0 <= cap }
-        if display.fps > 0, !list.contains(display.fps) { list.append(display.fps) }
-        return list.sorted()
+        let cap = display.maxFps
+        return Set([30, 60, 90, 120, 144, display.fps, cap].filter { $0 > 0 && $0 <= cap }).sorted()
     }
 }
 

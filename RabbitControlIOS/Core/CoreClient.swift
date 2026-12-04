@@ -84,6 +84,11 @@ enum CoreClient {
 
     // MARK: - 局域网发现
 
+    /// 核心与服务端使用 100000000...999999999 作为设备码。
+    nonisolated static func isValidDeviceID(_ id: String) -> Bool {
+        id.utf8.count == 9 && !id.hasPrefix("0") && id.utf8.allSatisfy { (48...57).contains($0) }
+    }
+
     /// 启动局域网发现(幂等)。`instanceID` 为本机随机实例 ID,用于过滤自身回环包。
     @discardableResult
     nonisolated static func startLANDiscovery(instanceID: UInt64, deviceName: String) -> Bool {
@@ -94,6 +99,20 @@ enum CoreClient {
 
     nonisolated static func stopLANDiscovery() {
         rc_lan_discovery_stop()
+    }
+
+    nonisolated static func clearLANPeers() {
+        rc_lan_clear_and_refresh()
+    }
+
+    @discardableResult
+    nonisolated static func upsertLANPeer(_ peer: BonjourPeer) -> Bool {
+        guard let data = try? JSONEncoder().encode(peer) else { return false }
+        return String(decoding: data, as: UTF8.self).withCString { rc_lan_upsert_external_peer($0) == 1 }
+    }
+
+    nonisolated static func removeLANPeer(instanceID: UInt64) {
+        rc_lan_remove_external_peer(instanceID)
     }
 
     /// 当前在线局域网节点快照。
@@ -117,7 +136,7 @@ enum CoreClient {
 }
 
 /// 局域网在线被控端节点,字段与 core `LanPeer` 一致。
-struct LANPeer: Codable, Identifiable, Hashable {
+nonisolated struct LANPeer: Codable, Identifiable, Hashable, Sendable {
     let instanceID: UInt64
     let name: String
     let addr: String

@@ -14,23 +14,31 @@ final class RabbitControlAppDelegate: NSObject, UIApplicationDelegate {
 @main
 struct RabbitControlIOSApp: App {
     @UIApplicationDelegateAdaptor(RabbitControlAppDelegate.self) private var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         CoreClient.installProcessSignalGuards()
         DebugLogStore.shared.bootstrapProcessEnvironment()
         _ = rc_apple_media_init()
+        SessionService.shared.observeAudioSession()
         ProxyConfigStore.shared.applyPersistedOnStartup()
         let target = AuthService.shared.serverTarget
         if !AuthService.shared.requiresPasswordChange {
             RuntimeService.shared.sync(AuthService.shared.session, target: target, rebuild: true)
         }
-        LANDiscoveryService.shared.start()
         NetworkMonitorService.shared.start()
     }
 
     var body: some Scene {
         WindowGroup {
             RootView()
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            switch phase {
+            case .active: LANDiscoveryService.shared.setForeground(true)
+            case .background: LANDiscoveryService.shared.setForeground(false)
+            default: break
+            }
         }
     }
 }

@@ -1,68 +1,155 @@
+import dnssd
 import Foundation
+import Network
 import UIKit
 
-/// 局域网发现服务:App 启动后开启监听,周期轮询 core 的节点快照并发布给 UI。
-///
-/// 移动端作为主控端只监听不广播(`rc-client-core` 默认行为);
-/// 轮询间隔 2s,与信标广播周期(1s)和 TTL 匹配,发现延迟可接受且几乎零功耗。
+@MainActor
 @Observable
 final class LANDiscoveryService {
-    /// 按设备 ID(原始或去空格格式化)查 LAN 直连地址。
-    func directAddr(forDeviceID deviceID: String) -> String? {
-        let compact = deviceID.replacingOccurrences(of: " ", with: "")
-        return peers.first { peer in
-            guard let id = peer.deviceID else { return false }
-            return id == deviceID || id.replacingOccurrences(of: " ", with: "") == compact
-        }?.addr
-    }
-
     static let shared = LANDiscoveryService()
+    static let serviceType = "_rabbitcontrol._udp"
 
     private(set) var peers: [LANPeer] = []
-    private var pollingTask: Task<Void, Never>?
+    private(set) var localNetworkPermissionDenied = false
+    private var browser: NWBrowser?
+    private var resolvers: [BonjourServiceKey: BonjourResolver] = [:]
+    private var retry: Task<Void, Never>?
+    private var hasLAN = false
+    private var isForeground = false
+    private let instanceID: UInt64
 
-    /// 本机随机实例 ID(过滤自身回环包),持久化保证同一安装内稳定。
-    private var instanceID: UInt64 {
+    private init() {
         let key = "lan.instanceID"
-        if let saved = UserDefaults.standard.object(forKey: key) as? UInt64 {
-            return saved
+        if let saved = UserDefaults.standard.object(forKey: key) as? UInt64, saved != 0 {
+            instanceID = saved
+        } else {
+            instanceID = UInt64.random(in: 1...UInt64.max)
+            UserDefaults.standard.set(instanceID, forKey: key)
         }
-        let generated = UInt64.random(in: 1...UInt64.max)
-        UserDefaults.standard.set(generated, forKey: key)
-        return generated
     }
 
-    private init() {}
+    func directAddr(forDeviceID deviceID: String) -> String? {
+        let compact = deviceID.replacingOccurrences(of: " ", with: "")
+        return peers.first { $0.deviceID?.replacingOccurrences(of: " ", with: "") == compact }?.addr
+    }
 
-    func start() {
-        guard pollingTask == nil else { return }
-        CoreClient.startLANDiscovery(instanceID: instanceID, deviceName: UIDevice.current.name)
-        pollingTask = Task { [weak self] in
-            while !Task.isCancelled {
-                let snapshot = await Task.detached(priority: .utility) {
-                    CoreClient.lanPeers()
-                }.value
-                guard let self, !Task.isCancelled else { return }
-                if snapshot != peers {
-                    peers = snapshot
-                }
-                try? await Task.sleep(for: .seconds(2))
+    func setForeground(_ active: Bool) {
+        guard active != isForeground else { return }
+        isForeground = active
+        if active { start() } else { stop() }
+    }
+
+    func restartForNetworkChange(hasLAN: Bool) {
+        self.hasLAN = hasLAN
+        stop()
+        start()
+    }
+
+    private func start() {
+        guard hasLAN, isForeground, browser == nil,
+              CoreClient.startLANDiscovery(instanceID: instanceID, deviceName: UIDevice.current.name) else { return }
+        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: "local."), using: .udp)
+        self.browser = browser
+        // 浏览、解析、清表都在同一队列，旧浏览实例已排队的回调不能写入新子网。
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
+            MainActor.assumeIsolated {
+                guard let self, let browser, self.browser === browser, browser.state == .ready else { return }
+                self.updateServices(results)
             }
         }
-    }
-
-    func stop() {
-        pollingTask?.cancel()
-        pollingTask = nil
-        CoreClient.stopLANDiscovery()
-    }
-
-    /// 切网时清空旧子网缓存并在 Wi-Fi/有线环境下重新拉起多播发现。
-    func restartForNetworkChange(hasLAN: Bool) {
-        stop()
-        peers = []
-        if hasLAN {
-            start()
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
+            MainActor.assumeIsolated {
+                guard let self, let browser, self.browser === browser else { return }
+                switch state {
+                case .ready:
+                    self.localNetworkPermissionDenied = false
+                    self.updateServices(browser.browseResults)
+                case .waiting(let error):
+                    self.clearServices()
+                    self.localNetworkPermissionDenied = error == .dns(Int32(kDNSServiceErr_PolicyDenied))
+                case .failed(let error):
+                    self.stop()
+                    self.localNetworkPermissionDenied = error == .dns(Int32(kDNSServiceErr_PolicyDenied))
+                    if !self.localNetworkPermissionDenied {
+                        self.retry = Task { [weak self] in
+                            try? await Task.sleep(for: .seconds(3))
+                            if !Task.isCancelled { self?.start() }
+                        }
+                    }
+                default: break
+                }
+            }
         }
+        browser.start(queue: .main)
+    }
+
+    private func stop() {
+        retry?.cancel()
+        retry = nil
+        browser?.cancel()
+        browser = nil
+        clearServices()
+        CoreClient.stopLANDiscovery()
+        localNetworkPermissionDenied = false
+    }
+
+    private func clearServices() {
+        let old = resolvers
+        resolvers.removeAll()
+        for resolver in old.values { resolver.cancel() }
+        CoreClient.clearLANPeers()
+        peers = []
+    }
+
+    private func updateServices(_ results: Set<NWBrowser.Result>) {
+        var found: [BonjourServiceKey: BonjourPeer] = [:]
+        for result in results {
+            guard case let .service(name, type, domain, interface) = result.endpoint,
+                  case let .bonjour(txt) = result.metadata,
+                  let peer = BonjourPeer(txt: txt, excluding: instanceID) else { continue }
+            let indices = result.interfaces.isEmpty ? [interface?.index ?? 0] : result.interfaces.map(\.index)
+            for index in indices {
+                let key = BonjourServiceKey(name: name, type: type, domain: domain,
+                                            interfaceIndex: UInt32(truncatingIfNeeded: index))
+                found[key] = peer
+            }
+        }
+
+        var changed = Set<UInt64>()
+        for (key, resolver) in resolvers where found[key]?.instanceID != resolver.peer.instanceID {
+            resolvers.removeValue(forKey: key)
+            resolver.cancel()
+            changed.insert(resolver.peer.instanceID)
+        }
+        for (key, peer) in found {
+            if let existing = resolvers[key] {
+                if existing.peer != peer {
+                    existing.peer = peer
+                    changed.insert(peer.instanceID)
+                }
+            } else if resolvers.count < 256 {
+                let resolver = BonjourResolver(key: key, peer: peer) { [weak self] sender in
+                    guard let self, self.resolvers[key] === sender else { return }
+                    self.publish([sender.peer.instanceID])
+                }
+                resolvers[key] = resolver
+                resolver.start()
+            }
+        }
+        publish(changed)
+    }
+
+    private func publish(_ changed: Set<UInt64>) {
+        guard !changed.isEmpty else { return }
+        for id in changed {
+            // 同一台 Mac 可从多个接口被发现。只有最后一个可用地址消失时才摘除节点。
+            let active = resolvers.values.filter { $0.peer.instanceID == id && !$0.addresses.isEmpty }
+            if var peer = active.first?.peer {
+                peer.addrs = Set(active.flatMap(\.addresses)).sorted()
+                if CoreClient.upsertLANPeer(peer) { continue }
+            }
+            CoreClient.removeLANPeer(instanceID: id)
+        }
+        peers = CoreClient.lanPeers()
     }
 }

@@ -24,6 +24,7 @@ struct AppBundleTests {
 
     @Test("已声明本地网络与面容 ID 权限的用途说明")
     func localNetworkAndFaceIDUsageDescription() {
+        #expect(Bundle.main.object(forInfoDictionaryKey: "NSBonjourServices") as? [String] == ["_rabbitcontrol._udp"])
         #expect(!(string("NSLocalNetworkUsageDescription") ?? "").isEmpty)
         #expect(!(string("NSFaceIDUsageDescription") ?? "").isEmpty)
     }

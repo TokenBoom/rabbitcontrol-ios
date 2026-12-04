@@ -7,7 +7,7 @@ import Testing
 
 struct CoreV020SyncTests {
 
-    @Test("核心版本与 CoreBuildInfo ABI 元数据对齐最新 v0.2.31+ / ABI v2 / Spec v1.0.1")
+    @Test("核心版本与 CoreBuildInfo ABI 元数据对齐 v0.2.53+ / ABI v2 / Spec v1.0.1")
     func coreVersionAndBuildInfoRoundtrip() throws {
         let ver = CoreClient.coreVersion
         #expect(!ver.isEmpty && ver != "unknown" && ver != "0.1.0")
@@ -15,7 +15,7 @@ struct CoreV020SyncTests {
         #expect(parts.count == 3)
         if parts.count == 3 {
             let tuple = (parts[0], parts[1], parts[2])
-            #expect(tuple >= (0, 2, 31))
+            #expect(tuple >= (0, 2, 53))
         }
         #expect(RCErrorCodes.specVersion == "1.0.1")
 
@@ -383,6 +383,30 @@ struct CoreV020SyncTests {
             "resolution_label": "1512×982 HiDPI (2774x1802)",
         ]) == "1512×982 HiDPI (2774x1802)")
         #expect(SessionHUD.resolvedResolutionLabel(from: ["resolution": "1920x1080"]) == "1920x1080")
+    }
+
+    @Test("编码器降采样保留显示模式，帧率菜单使用被控端实际刷新上限")
+    func adaptiveStreamKeepsDisplayMode() throws {
+        let payload: [String: Any] = [
+            "width": 1280, "height": 720, "fps": 60, "max_fps": 165,
+            "adaptive_reason": "encode_overload_res", "requested_width": 1920, "requested_height": 1080,
+            "capture_backend": "SCK", "encoder_hardware": true
+        ]
+        let display = try #require(SessionService.DisplayConfig.decode(from: payload))
+        #expect(display.matchesPreset(.init(width: 1920, height: 1080, label: "1080p")))
+        #expect(!display.matchesPreset(.init(width: 1280, height: 720, label: "720p")))
+        #expect(display.resolutionSummary.contains("流 1280×720"))
+        #expect(display.adaptiveHint != nil)
+        #expect(display.updating(codec: .hevc).captureBackend == "SCK")
+        #expect(display.encoderHardware == true)
+        #expect(SessionControlHub.fpsOptions(display: display) == [30, 60, 90, 120, 144, 165])
+        var throttled = payload
+        throttled["adaptive_reason"] = "encode_overload_fps"
+        throttled["requested_fps"] = 75
+        throttled["max_fps"] = 75
+        let limited = try #require(SessionService.DisplayConfig.decode(from: throttled))
+        #expect(limited.adaptiveHint?.contains("75 降至 60") == true)
+        #expect(SessionControlHub.fpsOptions(display: limited) == [30, 60, 75])
     }
 
     @Test("UU 智能光标 RGBA8 解码、scale_pct Retina 逻辑缩放与 (shape_id, scale_pct) 缓存隔离")

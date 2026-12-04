@@ -1,6 +1,7 @@
 import AVFAudio
 import CoreGraphics
 import Foundation
+import OSLog
 import RabbitControlCore
 import UIKit
 
@@ -49,8 +50,18 @@ final class SessionService {
     private(set) var stillRefinementEnabled = PrefsStore.shared.stillRefinementEnabled
     private(set) var mutuallyAuthenticated: Bool?
     private(set) var peerCertFingerprint: String?
+    private(set) var localIP: String?
+    private(set) var remoteIP: String?
     private(set) var audioMuted = false
     private var playbackActive = false
+    private var audioInterrupted = false
+    private var activeOutputPorts: [String] = []
+    private var audioObservers: [NSObjectProtocol] = []
+    private var playbackRetry: Task<Void, Never>?
+    private let audioLog = Logger(subsystem: "com.rabbitcontrol.ios", category: "SessionAudio")
+    private var nextAudioSample = ContinuousClock.now
+    private var previousAudioCounts: (input: Int, returned: Int, recoveries: Int)?
+    private var lastAudioState = ""
     private(set) var clipboardEnabled = false
     private(set) var receivedText: String?
     private(set) var display: DisplayConfig?
@@ -324,6 +335,10 @@ final class SessionService {
         let message: String?
         let error: String?
 
+        var isInProgress: Bool {
+            ["checking", "downloading", "relaying", "verifying", "installing", "restarting"].contains(stage)
+        }
+
         static func decode(from dict: [String: Any]) -> RemoteUpdateProgress? {
             guard let stage = dict["stage"] as? String, !stage.isEmpty else { return nil }
             return RemoteUpdateProgress(
@@ -413,14 +428,18 @@ final class SessionService {
             }
         }
 
-        let width, height, fps, maxFps: Int
+        private(set) var width, height, fps: Int
+        let maxFps: Int
         let nativeWidth: Int?
         let nativeHeight: Int?
-        let displayWidth: Int
-        let displayHeight: Int
-        let displayHidpi: Bool
+        private(set) var displayWidth, displayHeight: Int
+        private(set) var displayHidpi: Bool
+        private(set) var adaptiveReason: String?
+        private(set) var requestedWidth, requestedHeight, requestedFps: Int?
+        private(set) var captureBackend: String?
+        private(set) var encoderHardware: Bool?
         let presets: [Preset]
-        let codec: VideoCodec?
+        private(set) var codec: VideoCodec?
         let supportedCodecs: [VideoCodec]
         let clientSupportsHevc: Bool
         let clientSupportsAv1: Bool
@@ -429,6 +448,7 @@ final class SessionService {
         private enum CodingKeys: String, CodingKey {
             case width, height, nativeWidth, nativeHeight, fps, maxFps, presets
             case displayWidth, displayHeight, displayHidpi
+            case adaptiveReason, requestedWidth, requestedHeight, requestedFps, captureBackend, encoderHardware
             case codec, supportedCodecs, clientSupportsHevc, clientSupportsAv1, advisory
         }
 
@@ -485,6 +505,12 @@ final class SessionService {
             }
             fps = try c.decode(Int.self, forKey: .fps)
             maxFps = try c.decode(Int.self, forKey: .maxFps)
+            adaptiveReason = try c.decodeIfPresent(String.self, forKey: .adaptiveReason)
+            requestedWidth = try c.decodeIfPresent(Int.self, forKey: .requestedWidth)
+            requestedHeight = try c.decodeIfPresent(Int.self, forKey: .requestedHeight)
+            requestedFps = try c.decodeIfPresent(Int.self, forKey: .requestedFps)
+            captureBackend = try c.decodeIfPresent(String.self, forKey: .captureBackend)
+            encoderHardware = try c.decodeIfPresent(Bool.self, forKey: .encoderHardware)
             presets = try c.decodeIfPresent([Preset].self, forKey: .presets) ?? []
             let parsedCodec = VideoCodec.parse(try c.decodeIfPresent(String.self, forKey: .codec))
             codec = parsedCodec
@@ -525,16 +551,33 @@ final class SessionService {
             return list
         }
 
-        /// 判断预设是否对应当前生效的流像素或 HiDPI 逻辑显示模式。
+        /// 编码器降采样时，分辨率菜单仍选中被控端的显示模式。
+        var selectedResolution: (width: Int, height: Int)? {
+            if displayWidth > 0, displayHeight > 0 { return (displayWidth, displayHeight) }
+            if adaptiveReason == "encode_overload_res" {
+                guard let requestedWidth, let requestedHeight,
+                      requestedWidth > 0, requestedHeight > 0 else { return nil }
+                return (requestedWidth, requestedHeight)
+            }
+            return width > 0 && height > 0 ? (width, height) : nil
+        }
+
         func matchesPreset(_ preset: Preset) -> Bool {
-            if preset.width == width && preset.height == height {
-                return true
+            guard let selectedResolution else { return false }
+            return preset.width == selectedResolution.width && preset.height == selectedResolution.height
+        }
+
+        var adaptiveHint: String? {
+            switch adaptiveReason {
+            case "encode_overload_fps":
+                if let requestedFps, requestedFps > fps {
+                    return "被控端编码负载较高，帧率已从 \(requestedFps) 降至 \(fps) fps。"
+                }
+                return "被控端编码负载较高，当前帧率为 \(fps) fps。"
+            case "encode_overload_res":
+                return "被控端编码负载较高，当前视频流为 \(width) × \(height)。"
+            default: return nil
             }
-            if displayHidpi, displayWidth > 0, displayHeight > 0,
-               preset.width == displayWidth && preset.height == displayHeight {
-                return true
-            }
-            return false
         }
 
         /// 菜单展示的当前分辨率摘要（HiDPI 缩放/1:1 直出时同时标注逻辑模式与物理流像素）。
@@ -542,6 +585,12 @@ final class SessionService {
             if displayHidpi, displayWidth > 0, displayHeight > 0,
                (displayWidth != width || displayHeight != height) {
                 return "\(displayWidth) × \(displayHeight) HiDPI (\(width)×\(height))"
+            }
+            if adaptiveReason == "encode_overload_res" {
+                if let selectedResolution {
+                    return "\(selectedResolution.width) × \(selectedResolution.height)（流 \(width)×\(height)）"
+                }
+                return "流 \(width) × \(height)"
             }
             return "\(width) × \(height)"
         }
@@ -555,23 +604,15 @@ final class SessionService {
             displayHeight: Int? = nil,
             displayHidpi: Bool? = nil
         ) -> DisplayConfig {
-            DisplayConfig(
-                width: width ?? self.width,
-                height: height ?? self.height,
-                fps: fps ?? self.fps,
-                maxFps: maxFps,
-                presets: presets,
-                codec: codec ?? self.codec,
-                supportedCodecs: supportedCodecs,
-                clientSupportsHevc: clientSupportsHevc,
-                clientSupportsAv1: clientSupportsAv1,
-                advisory: advisory,
-                nativeWidth: nativeWidth,
-                nativeHeight: nativeHeight,
-                displayWidth: displayWidth ?? self.displayWidth,
-                displayHeight: displayHeight ?? self.displayHeight,
-                displayHidpi: displayHidpi ?? self.displayHidpi
-            )
+            var updated = self
+            if let width { updated.width = width }
+            if let height { updated.height = height }
+            if let fps { updated.fps = fps }
+            if let codec { updated.codec = codec }
+            if let displayWidth { updated.displayWidth = displayWidth }
+            if let displayHeight { updated.displayHeight = displayHeight }
+            if let displayHidpi { updated.displayHidpi = displayHidpi }
+            return updated
         }
 
         static func decode(
@@ -709,6 +750,8 @@ final class SessionService {
     }
 
     func close() {
+        previousAudioCounts = nil
+        lastAudioState = ""
         let closingSessionID = sessionID
         releasePressedInput()
         setPlaybackActive(false)
@@ -727,6 +770,8 @@ final class SessionService {
         stillRefinementEnabled = PrefsStore.shared.stillRefinementEnabled
         mutuallyAuthenticated = nil
         peerCertFingerprint = nil
+        localIP = nil
+        remoteIP = nil
         audioMuted = false
         clearClipboard()
         display = nil
@@ -794,6 +839,7 @@ final class SessionService {
             applyUpdate(update)
         }
         reconcilePreferredCodecIfNeeded()
+        sampleAudioProgress()
         if obj["running"] as? Bool == false, case .ended = state {
             // 已结束状态保持不变
         } else if obj["running"] as? Bool == false {
@@ -807,7 +853,8 @@ final class SessionService {
             pollTask?.cancel()
         }
         if clipboardEnabled {
-            if !isConnected || effectiveWatchOnly { clearClipboard() }
+            if !isConnected { clearClipboard() }
+            else if effectiveWatchOnly { setClipboardEnabled(false) }
             else if let ptr = rc_apple_clipboard_take() {
                 defer { rc_string_free(ptr) }
                 receivedText = try? JSONDecoder().decode(String.self, from: Data(String(cString: ptr).utf8))
@@ -905,6 +952,8 @@ final class SessionService {
             }
             mutuallyAuthenticated = data?["mtls_active"] as? Bool
             peerCertFingerprint = data?["peer_cert_fingerprint"] as? String
+            localIP = data?["local_ip"] as? String
+            remoteIP = data?["remote_ip"] as? String
             if negotiatedAt == nil {
                 negotiatedAt = .now
             }
@@ -1438,9 +1487,13 @@ final class SessionService {
         sendCommand(["type": "set_media_paused", "paused": paused])
         if paused {
             setPlaybackActive(false)
-        } else if isConnected {
-            if !audioMuted { setPlaybackActive(true) }
-            _ = requestIDR()
+        } else {
+            // 纯工具连接以禁用音频握手，恢复桌面时需把本次会话的播放选择同步给对端。
+            sendCommand(["type": "set_audio_muted", "muted": audioMuted])
+            if isConnected {
+                setPlaybackActive(!audioMuted)
+                _ = requestIDR()
+            }
         }
     }
 
@@ -1456,7 +1509,10 @@ final class SessionService {
         if enabled {
             releasePressedInput()
             if clipboardEnabled { setClipboardEnabled(false) }
-        } else if isConnected, let id = sessionID {
+        }
+        // 键鼠释放与模式切换共用 inputQueue，确保对端先收到抬起事件。
+        sendCommand(["type": "set_watch_only", "enabled": enabled])
+        if !enabled, isConnected, let id = sessionID {
             ToolService.shared.start(sessionID: id)
         }
     }
@@ -1498,52 +1554,50 @@ final class SessionService {
     }
 
     func switchRemoteDisplay(id: String) async -> RCUiError? {
-        let idVal: Any = UInt32(id) ?? id
-        if let err = await sendExtendedControlCommand(["type": "switch_display", "display_id": idVal]) {
-            return err
-        }
-        if let current = displaysState {
-            displaysState = DisplaysState(displays: current.displays, activeDisplayID: id)
-        }
-        return nil
+        guard let displayID = UInt32(id) else { return CoreClient.resolveUiError(code: RCErrorCodes.validationInvalidInput) }
+        return await sendExtendedControlCommand(["type": "switch_display", "display_id": displayID])
     }
 
     func createRemoteVirtualDisplay(width: Int = 1920, height: Int = 1080, hidpi: Bool = true) async -> RCUiError? {
-        await sendExtendedControlCommand([
-            "type": "create_virtual_display",
-            "width": width,
-            "height": height,
-            "hidpi": hidpi,
-        ])
+        await sendExtendedControlCommand(["type": "create_virtual_display", "width": width, "height": height, "hidpi": hidpi])
     }
 
     func removeRemoteVirtualDisplay(id: String) async -> RCUiError? {
-        let idVal: Any = UInt32(id) ?? id
-        return await sendExtendedControlCommand(["type": "remove_virtual_display", "display_id": idVal])
+        guard let displayID = UInt32(id) else { return CoreClient.resolveUiError(code: RCErrorCodes.validationInvalidInput) }
+        return await sendExtendedControlCommand(["type": "remove_virtual_display", "display_id": displayID])
     }
 
     func setRemotePrivacyMode(_ mode: String) async -> RCUiError? {
-        if let err = await sendExtendedControlCommand(["type": "set_privacy_mode", "mode": mode]) {
-            return err
-        }
-        privacyState = PrivacyState(supported: true, enabled: mode != "off", mode: mode, preset: privacyState?.preset)
-        return nil
+        await sendExtendedControlCommand(["type": "set_privacy_mode", "mode": mode, "preset": privacyState?.preset ?? "preset-1"])
     }
 
     func setRemoteHostMute(_ muted: Bool) async -> RCUiError? {
-        if let err = await sendExtendedControlCommand(["type": "set_host_mute", "muted": muted]) {
-            return err
-        }
-        hostMuteState = HostMuteState(supported: true, muted: muted)
-        return nil
+        await sendExtendedControlCommand(["type": "set_host_mute", "muted": muted])
     }
 
     func triggerRemoteHostUpdate() async -> RCUiError? {
-        await sendExtendedControlCommand(["type": "trigger_remote_update"])
+        guard let id = sessionID, isConnected, !effectiveWatchOnly,
+              let host = hostInfo, host.isOwnerSession, host.updateCapable else {
+            return CoreClient.resolveUiError(code: RCErrorCodes.toolForbidden)
+        }
+        do {
+            let release = try await RemoteHostRelease.latest()
+            guard sessionID == id, hostInfo == host, !Task.isCancelled else {
+                return CoreClient.resolveUiError(code: RCErrorCodes.sessionDisconnected)
+            }
+            return await sendExtendedControlCommand([
+                "type": "trigger_remote_update", "release_json": release.manifest, "sha256sums": release.checksums,
+            ])
+        } catch {
+            return CoreClient.resolveUiError(code: RCErrorCodes.validationInvalidInput, detail: "读取官方版本信息失败（\(error.localizedDescription)）")
+        }
     }
 
     func cancelRemoteHostUpdate() async -> RCUiError? {
-        await sendExtendedControlCommand(["type": "cancel_remote_update"])
+        guard let host = hostInfo, host.isOwnerSession, host.updateCapable else {
+            return CoreClient.resolveUiError(code: RCErrorCodes.toolForbidden)
+        }
+        return await sendExtendedControlCommand(["type": "cancel_remote_update"])
     }
 
     /// 向被控端请求立即编出关键帧（对应 core v0.2.16+ `SessionCommand::RequestIdr`，不触发采集/编码管线拆建，支持观看模式前后台恢复）。
@@ -1601,30 +1655,121 @@ final class SessionService {
     func setAudioMuted(_ muted: Bool) {
         guard isConnected else { return }
         audioMuted = muted
-        setPlaybackActive(!muted)
+        setPlaybackActive(!muted && !mediaPaused)
         sendCommand(["type": "set_audio_muted", "muted": muted])
     }
 
-    /// App 切回前台时重新激活音频会话(防止后台被系统打断后无声)。
+    private func sampleAudioProgress() {
+        let now = ContinuousClock.now
+        guard playbackActive, isConnected, !mediaPaused, !audioMuted, now >= nextAudioSample else { return }
+        nextAudioSample = now + .seconds(4)
+        guard let raw = CoreClient.withRustString(rc_apple_media_stats()),
+              let json = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+              let counts = json["audio"] as? [String: Int],
+              let input = counts["non_silent_frames"], let returned = counts["returned_buffers"],
+              let recoveries = counts["recoveries"] else { return }
+        defer { previousAudioCounts = (input, returned, recoveries) }
+        guard let old = previousAudioCounts else { return }
+        let incoming = input - old.input
+        let completed = returned - old.returned
+        let state = incoming == 0 ? "no_nonsilent_input" : (completed == 0 ? "output_waiting" : "playing")
+        if state != lastAudioState || recoveries != old.recoveries || DebugLogStore.shared.isEnabled {
+            let session = AVAudioSession.sharedInstance()
+            let route = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+            audioLog.notice("state=\(state, privacy: .public) input=\(incoming) returned=\(completed) rebuilds=\(recoveries - old.recoveries) route=\(route, privacy: .public) volume=\(session.outputVolume)")
+            lastAudioState = state
+        }
+    }
+
+    func observeAudioSession() {
+        guard audioObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let names = [AVAudioSession.interruptionNotification, AVAudioSession.routeChangeNotification,
+                     AVAudioSession.mediaServicesWereLostNotification, AVAudioSession.mediaServicesWereResetNotification]
+        audioObservers = names.map { name in
+            center.addObserver(forName: name, object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] note in
+                let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    switch name {
+                    case AVAudioSession.interruptionNotification:
+                        if type == AVAudioSession.InterruptionType.began.rawValue {
+                            self.suspendSystemOutput()
+                        } else if type == AVAudioSession.InterruptionType.ended.rawValue {
+                            self.audioInterrupted = false
+                            if AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
+                                self.resumeAudioIfNeeded()
+                            }
+                        }
+                    case AVAudioSession.mediaServicesWereLostNotification:
+                        self.suspendSystemOutput()
+                    case AVAudioSession.mediaServicesWereResetNotification:
+                        self.audioInterrupted = false
+                        self.resumeAudioIfNeeded()
+                    default:
+                        if reason != AVAudioSession.RouteChangeReason.categoryChange.rawValue,
+                           self.activeOutputPorts != self.currentOutputPorts {
+                            self.resumeAudioIfNeeded()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var currentOutputPorts: [String] {
+        AVAudioSession.sharedInstance().currentRoute.outputs.map(\.uid)
+    }
+
+    private func suspendSystemOutput() {
+        audioInterrupted = true
+        playbackRetry?.cancel()
+        playbackRetry = nil
+        playbackActive = false
+        RCSetAudioOutputActive(false)
+    }
+
     func resumeAudioIfNeeded() {
-        guard isConnected, !audioMuted else { return }
+        guard isConnected, !mediaPaused, !audioMuted, !audioInterrupted else { return }
         playbackActive = false
         setPlaybackActive(true)
     }
 
     private func setPlaybackActive(_ active: Bool) {
-        guard playbackActive != active else { return }
+        if !active {
+            playbackRetry?.cancel()
+            playbackRetry = nil
+        }
+        guard playbackActive != active, !active || !audioInterrupted else { return }
         let audio = AVAudioSession.sharedInstance()
+        if !active { RCSetAudioOutputActive(false) }
         do {
             if active {
-                try audio.setCategory(.playback, options: [.mixWithOthers])
+                if audio.category != .playback || !audio.categoryOptions.contains(.mixWithOthers) {
+                    try audio.setCategory(.playback, options: [.mixWithOthers])
+                }
                 try audio.setActive(true)
+                playbackRetry?.cancel()
+                playbackRetry = nil
+                activeOutputPorts = currentOutputPorts
+                RCSetAudioOutputActive(true)
             } else {
                 try audio.setActive(false, options: [.notifyOthersOnDeactivation])
             }
             playbackActive = active
         } catch {
             playbackActive = false
+            if active {
+                RCSetAudioOutputActive(false)
+                guard playbackRetry == nil else { return }
+                playbackRetry = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                    self?.playbackRetry = nil
+                    self?.resumeAudioIfNeeded()
+                }
+            }
         }
     }
 
@@ -1638,8 +1783,7 @@ final class SessionService {
         let targetH = height > 0 ? height : display.height
         let targetFps = fps > 0 ? fps : display.fps
         let resValid = isFpsOnly
-            || (width == display.width && height == display.height)
-            || (display.displayWidth > 0 && width == display.displayWidth && height == display.displayHeight)
+            || (width == display.selectedResolution?.width && height == display.selectedResolution?.height)
             || display.presets.contains { $0.width == width && $0.height == height }
         guard resValid, (0...max(0, display.maxFps)).contains(fps) else { return }
         sendCommand(["type": "set_stream_params", "width": wireW, "height": wireH, "fps": targetFps])
@@ -1754,7 +1898,7 @@ final class SessionService {
     }
 
     func setClipboardEnabled(_ enabled: Bool) {
-        guard isConnected, !effectiveWatchOnly else { return }
+        guard isConnected, !enabled || !effectiveWatchOnly else { return }
         clearClipboard()
         clipboardEnabled = enabled
         sendCommand(["type": "set_clipboard_enabled", "enabled": enabled])

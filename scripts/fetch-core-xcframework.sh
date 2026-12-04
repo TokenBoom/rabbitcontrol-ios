@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
-# 从 TokenBoom/rabbitcontrol-core GitHub Release 拉取最新预编译 RabbitControlCore.xcframework，
-# 校验 SHA-256 完整性后解压至 Vendor/RabbitControlCore.xcframework（不再本地编译 Rust 源码）。
+# 安装随 iOS 交付、已锁定 SHA-256 的移动内核至 Vendor/RabbitControlCore.xcframework。
 #
 # 用法:
 #   ./scripts/fetch-core-xcframework.sh [--force] [--sync-headers]
 #
 # 参数:
-#   --force         忽略本地已缓存的同 SHA-256 版本，强制重新下载解压
+#   --force         忽略本地已缓存的同 SHA-256 版本，强制重新解压
 #   --sync-headers  同时将 xcframework 内的 FFI 头文件同步到 Vendor/include/
 #
 # 环境变量:
 #   RC_CORE_REPO    目标 GitHub 仓库（默认 TokenBoom/rabbitcontrol-core）
-#   RC_CORE_TAG     Release 标签（默认 latest，自动取最新正式 Release；也可传如 v0.2.2）
+#   RC_CORE_TAG     显式选择其他 Release 做兼容性测试（如 v0.2.53 或 latest）
 #   RC_CORE_ARCHIVE 本地构建的 xcframework.tar.gz，也可用 git config --local rabbitcontrol.coreArchive 设置
 #   GH_TOKEN / GITHUB_TOKEN  可选令牌（公开仓库无需配置，CI 中传入可避免限流）
 set -euo pipefail
@@ -48,6 +47,12 @@ ARCHIVE_NAME="RabbitControlCore.xcframework.tar.gz"
 CHECKSUM_NAME="${ARCHIVE_NAME}.sha256"
 META_NAME="platform-ios.json"
 
+PINNED_ARCHIVE="$VENDOR_DIR/Packages/core-0.2.53-mobile.2.xcframework.tar.gz"
+PINNED_SHA="6b907bfea864a51e19841610ddf0ca2dd7c8d16339cb61841a84dfc56b11c90f"
+if [[ -z "$LOCAL_ARCHIVE" && -z "${RC_CORE_TAG:-}" && -z "${RC_CORE_REPO:-}" ]]; then
+    LOCAL_ARCHIVE="$PINNED_ARCHIVE"
+fi
+
 if [[ "$CORE_TAG" == "latest" ]]; then
     BASE_URL="https://github.com/${CORE_REPO}/releases/latest/download"
 else
@@ -72,6 +77,10 @@ if [[ -n "$LOCAL_ARCHIVE" ]]; then
     ARCHIVE_PATH="$LOCAL_ARCHIVE"
     EXPECTED_SHA="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{print $1}')"
     RELEASE_DESC="本地构建 $(basename "$LOCAL_ARCHIVE")"
+    if [[ "$LOCAL_ARCHIVE" == "$PINNED_ARCHIVE" && "$EXPECTED_SHA" != "$PINNED_SHA" ]]; then
+        echo "error: 随附的移动内核校验失败: $LOCAL_ARCHIVE" >&2
+        exit 1
+    fi
 else
     curl -fsSL --retry 3 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o "$TMP_DIR/$CHECKSUM_NAME" "${BASE_URL}/${CHECKSUM_NAME}"
     EXPECTED_SHA="$(awk 'NR==1 {print tolower($1)}' "$TMP_DIR/$CHECKSUM_NAME")"

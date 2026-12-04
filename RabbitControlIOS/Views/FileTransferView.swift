@@ -637,12 +637,9 @@ struct FileTransferView: View {
         guard let sid = session.sessionID else { return }
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         let fullPath = (tools.currentPath as NSString).appendingPathComponent(entry.name)
-        let dirToRefresh = tools.currentPath
         Task {
             if let err = await tools.fileRenameRemote(sessionID: sid, path: fullPath, newName: trimmed) {
                 RCErrorCenter.shared.present(err)
-            } else {
-                list(dirToRefresh)
             }
         }
     }
@@ -650,12 +647,9 @@ struct FileTransferView: View {
     private func deleteRemote(_ entry: ToolService.RemoteFileEntry) {
         guard let sid = session.sessionID else { return }
         let fullPath = (tools.currentPath as NSString).appendingPathComponent(entry.name)
-        let dirToRefresh = tools.currentPath
         Task {
             if let err = await tools.fileDeleteRemote(sessionID: sid, path: fullPath) {
                 RCErrorCenter.shared.present(err)
-            } else {
-                list(dirToRefresh)
             }
         }
     }

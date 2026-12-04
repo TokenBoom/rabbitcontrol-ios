@@ -276,14 +276,12 @@ final class RuntimeService {
     /// 通过信令连接账号设备或伙伴设备。阻塞在后台线程完成,调用方无需关心线程。
     /// - Parameters:
     ///   - targetID: 9 位设备码
-    ///   - lanDirectAddr: 局域网直连地址(加速,可选)
     ///   - connectionMode: 显式指定连接模式(默认取 `PrefsStore.shared.connectionMode`)
     ///   - toolsOnly: 纯工具无头模式标记
     static func connect(
         targetID: String,
         password: String? = nil,
         watchOnly: Bool = false,
-        lanDirectAddr: String? = nil,
         connectionMode: ConnectionMode? = nil,
         toolsOnly: Bool = false
     ) async throws -> ConnectResult {
@@ -301,11 +299,11 @@ final class RuntimeService {
         let interaction = InteractionPrefs.shared
         let effectiveMode = connectionMode ?? prefs.connectionMode
         try validateProxyAndConnectionMode(effectiveMode)
-        if effectiveMode != .auto && !RCSupportsRuntimeConnectionMode() {
+        if !effectiveMode.isSupportedByCore {
             throw AuthService.AuthError.structured(RCUiError(
                 code: RCErrorCodes.validationInvalidConfig,
                 title: "当前内核不支持指定连接模式",
-                message: "请更新 RabbitControl 后再使用「\(effectiveMode.shortLabel)」。",
+                message: "当前内核支持自动路由。请在连接模式中选择「自动路由」后重试。",
                 suggestion: "",
                 severity: .error,
                 presentation: .toast,
@@ -331,11 +329,7 @@ final class RuntimeService {
             "encrypt_connection": prefs.encryptConnection,
         ]
         if let password, !password.isEmpty { dict["password"] = password }
-        if effectiveMode != .tcpRelay,
-           ProxyConfigStore.shared.config.mode == .none,
-           let lanDirectAddr {
-            dict["lan_direct_addr"] = lanDirectAddr
-        }
+        // rc_runtime_connect 在获取连接授权后按 target_id 从发现表取全部当前 LAN 候选。
         guard let payload = jsonString(dict) else {
             throw AuthService.AuthError.badResponse
         }

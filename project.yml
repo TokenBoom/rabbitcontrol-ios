@@ -44,6 +44,8 @@ targets:
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UIRequiresFullScreen: true
+        NSBonjourServices:
+          - _rabbitcontrol._udp
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations: {}
@@ -57,7 +59,7 @@ targets:
           - "Generated/**"
     dependencies:
       - target: RabbitControlSpec
-      # rabbitcontrol-core 预编译移动端 FFI 静态库,由 scripts/fetch-core-xcframework.sh 从 Release 拉取(静态链接,不嵌入)
+      # rabbitcontrol-core 预编译移动端 FFI 静态库,由 scripts/fetch-core-xcframework.sh 从锁定归档解压(静态链接,不嵌入)
       - framework: Vendor/RabbitControlCore.xcframework
         embed: false
       # VideoToolbox 解码链路依赖的系统框架(rc-decode-vt 手工 FFI)
@@ -70,7 +72,6 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.rabbitcontrol.ios
         SWIFT_OBJC_BRIDGING_HEADER: RabbitControlIOS/Core/RabbitControlBridge.h
-        CODE_SIGN_ENTITLEMENTS: RabbitControlIOS/RabbitControlIOS.entitlements
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         # Xcode 将构建设置与上方 info.properties 合并为最终 Info.plist。
         GENERATE_INFOPLIST_FILE: "YES"

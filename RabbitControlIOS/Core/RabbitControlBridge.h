@@ -1,4 +1,5 @@
-#pragma once
+#ifndef RABBITCONTROL_IOS_BRIDGE_H
+#define RABBITCONTROL_IOS_BRIDGE_H
 
 #include <stddef.h>
 #include <rabbitcontrol_core.h>
@@ -13,6 +14,12 @@ static inline RCNativeDebugLogSetter _Nullable RCGetNativeDebugLogSetter(void) {
 #endif
 }
 
+static inline void RCSetAudioOutputActive(bool active) {
+#ifdef RC_HAS_IOS_AUDIO_RECOVERY
+    rc_apple_audio_output_set_active(active);
+#endif
+}
+
 static inline bool RCSupportsRuntimeConnectionMode(void) {
 #ifdef RC_HAS_RUNTIME_CONNECTION_MODE
     return true;
@@ -20,3 +27,5 @@ static inline bool RCSupportsRuntimeConnectionMode(void) {
     return false;
 #endif
 }
+
+#endif

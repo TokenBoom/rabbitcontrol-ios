@@ -465,6 +465,7 @@ struct IPadDevicesSplitPane: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    LocalNetworkPermissionNotice()
                     if let uiErr = auth.devicesUiError {
                         RCInlineErrorView(
                             error: uiErr,

@@ -52,7 +52,7 @@ struct SettingsView: View {
             Section {
                 Picker("默认连接模式", selection: $prefs.connectionMode) {
                     ForEach(ConnectionMode.allCases) { item in
-                        Text(item.label).tag(item)
+                        Text(item.label).tag(item).disabled(!item.isSupportedByCore)
                     }
                 }
                 .accessibilityIdentifier("settings.connectionMode")
@@ -64,7 +64,11 @@ struct SettingsView: View {
                 }
                 .accessibilityIdentifier("settings.proxy")
             } header: { Text("网络与路由") } footer: {
-                Text("「自动路由」按局域网 → UDP P2P → TCP P2P → mTLS 中继四阶智能连接；启用代理时需使用「自动路由」或「强制 TCP 中继」。")
+                if ConnectionMode.tcpRelay.isSupportedByCore {
+                    Text("「自动路由」按局域网 → UDP P2P → TCP P2P → mTLS 中继四阶智能连接；启用代理时需使用「自动路由」或「强制 TCP 中继」。")
+                } else {
+                    Text("当前内核支持自动路由，会按网络状况选择局域网直连、P2P 或中继。")
+                }
             }
 
             Section {

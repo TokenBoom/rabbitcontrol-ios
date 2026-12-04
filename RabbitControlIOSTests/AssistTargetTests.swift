@@ -7,7 +7,7 @@ struct AssistTargetTests {
         #expect(AssistTarget("[::1]:65535") == .direct("[::1]:65535"))
         #expect(AssistTarget("123 456 789") == .account("123456789"))
     }
-    @Test(arguments: ["", "123", "abc:42", "::1:1", "12345678a", "127.0.0.1:0", "127.0.0.1:65536"])
+    @Test(arguments: ["", "123", "012 345 678", "abc:42", "::1:1", "12345678a", "127.0.0.1:0", "127.0.0.1:65536"])
     func invalidTarget(_ text: String) { #expect(AssistTarget(text) == nil) }
 
     @Test func portCompletionSuggestsDefaultPortForBareIP() {

@@ -35,9 +35,7 @@ jobs:
             "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
           ditto -x -k "$RUNNER_TEMP/xcodegen.zip" "$RUNNER_TEMP/xcodegen"
           echo "$(dirname "$(find "$RUNNER_TEMP/xcodegen" -type f -path '*/bin/xcodegen')")" >> "$GITHUB_PATH"
-      - name: Download latest prebuilt xcframework from Release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Install pinned mobile xcframework
         run: |
           ./scripts/fetch-core-xcframework.sh --force
           ls Vendor/RabbitControlCore.xcframework

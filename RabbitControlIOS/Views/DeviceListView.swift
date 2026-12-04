@@ -1,5 +1,17 @@
 import SwiftUI
 
+struct LocalNetworkPermissionNotice: View {
+    var body: some View {
+        if LANDiscoveryService.shared.localNetworkPermissionDenied,
+           let url = URL(string: UIApplication.openSettingsURLString) {
+            Link(destination: url) {
+                Label("在设置中允许本地网络访问，发现附近的设备", systemImage: "network.slash")
+                    .font(.subheadline)
+            }
+        }
+    }
+}
+
 /// 「我的设备」主页:可控设备列表,在线/离线分组折叠(移动端适配版 P1/P3)。
 ///
 /// 数据源为**登录账号的设备**;局域网发现不作为独立设备来源,
@@ -68,6 +80,7 @@ struct DeviceListView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 header
+                LocalNetworkPermissionNotice()
                 if let uiErr = auth.devicesUiError {
                     RCInlineErrorView(
                         error: uiErr,

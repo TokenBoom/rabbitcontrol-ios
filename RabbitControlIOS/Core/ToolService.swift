@@ -396,15 +396,21 @@ final class ToolService {
         terminalResizeAsync(sessionID: sessionID, termID: id, cols: cols, rows: rows)
     }
 
-    /// 重命名终端会话标签（同步更新本地标题并向远端发送 `terminal_rename`）。
+    /// 对端发回 renamed 后更新本地终端标题。
     func terminalRename(sessionID: UInt64, termID: UInt32, name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if let idx = terminals.firstIndex(where: { $0.id == termID }) {
-            terminals[idx].title = trimmed
+        guard Self.canControl(sessionID), !trimmed.isEmpty,
+              let payload = Self.payload(["op": "terminal_rename", "term_id": termID, "name": trimmed]) else { return }
+        opQueue.async {
+            let result = Self.callFFI(sessionID: sessionID, payload)
+            guard result?["ok"] as? Bool != true else { return }
+            let err = Self.extractToolUiError(from: result, fallbackCode: RCErrorCodes.toolTerminalFailed)
+            Task { @MainActor in
+                guard self.owner == sessionID else { return }
+                self.lastError = err.message
+                self.lastUiError = err
+            }
         }
-        guard let p = Self.payload(["op": "terminal_rename", "term_id": termID, "name": trimmed]) else { return }
-        opQueue.async { _ = Self.callFFI(sessionID: sessionID, p) }
     }
 
     /// 被控端处于锁屏/登录窗口时提交系统口令解锁远程终端（基线 §7.2 `v0.2.1`）。
@@ -596,10 +602,21 @@ final class ToolService {
 
     /// 移除单条已完成/失败/已取消的传输记录（对齐 §7.1 `file_remove_transfer`）。
     func fileRemoveTransfer(sessionID: UInt64, transferID: UInt64) {
-        cleanupStagedUpload(for: transferID)
-        transfers.removeAll { $0.id == transferID }
-        if let p = Self.payload(["op": "file_remove_transfer", "id": transferID]) {
-            opQueue.async { _ = Self.callFFI(sessionID: sessionID, p) }
+        guard Self.canControl(sessionID),
+              let payload = Self.payload(["op": "file_remove_transfer", "id": transferID]) else { return }
+        opQueue.async {
+            let result = Self.callFFI(sessionID: sessionID, payload)
+            let error = result?["ok"] as? Bool == true ? nil : Self.extractToolUiError(from: result, fallbackCode: RCErrorCodes.toolFileTransferFailed)
+            Task { @MainActor in
+                guard self.owner == sessionID else { return }
+                if let error {
+                    self.fileError = error.message
+                    self.fileUiError = error
+                } else {
+                    self.cleanupStagedUpload(for: transferID)
+                    self.transfers.removeAll { $0.id == transferID }
+                }
+            }
         }
     }
 
@@ -896,7 +913,7 @@ final class ToolService {
         for s in list {
             guard let id = (s["termId"] as? NSNumber ?? s["term_id"] as? NSNumber)?.uint32Value else { continue }
             discoveredIDs.append(id)
-            let title = s["title"] as? String ?? ""
+            let title = s["name"] as? String ?? s["title"] as? String ?? ""
             let cwd = s["cwd"] as? String
             let cols = (s["cols"] as? NSNumber)?.uint16Value ?? preferredCols
             let rows = (s["rows"] as? NSNumber)?.uint16Value ?? preferredRows
@@ -959,36 +976,31 @@ final class ToolService {
                         let rawSessions = (ev["sessions"] ?? ev["items"] ?? ev["list"]) as? [[String: Any]] ?? []
                         applyTerminalSessionList(rawSessions, sessionID: sid)
                     }
-                case "opened":
+                case "opened", "attached", "renamed":
                     guard let id = (ev["termId"] as? NSNumber)?.uint32Value else { continue }
-                    let info = ev["session"] as? [String: Any]
-                    let title = info?["title"] as? String ?? ""
-                    let cwd = info?["cwd"] as? String
+                    if ev["ok"] as? Bool == false {
+                        let error = Self.extractToolUiError(from: ev, fallbackCode: RCErrorCodes.toolTerminalFailed)
+                        lastUiError = error
+                        lastError = error.message.isEmpty ? error.title : error.message
+                        if type == "opened" {
+                            terminals.removeAll { $0.id == id }
+                            if activeTermID == id { activeTermID = terminals.first?.id }
+                        }
+                        continue
+                    }
+                    let info = ev["session"] as? [String: Any] ?? ev
+                    let title = info["name"] as? String ?? info["title"] as? String ?? ""
+                    let cwd = info["cwd"] as? String
                     if let idx = terminals.firstIndex(where: { $0.id == id }) {
                         if !title.isEmpty { terminals[idx].title = title }
                         if let cwd, !cwd.isEmpty { terminals[idx].cwd = cwd }
-                        terminals[idx].exited = false
-                    } else {
+                        if type != "renamed" { terminals[idx].attached = info["attached"] as? Bool ?? true }
+                    } else if type != "renamed" {
                         terminalSerial += 1
-                        terminals.append(TerminalTab(
-                            id: id,
-                            index: terminalSerial,
-                            title: title,
-                            cwd: cwd,
-                            cols: preferredCols,
-                            rows: preferredRows,
-                            attached: true
-                        ))
+                        terminals.append(TerminalTab(id: id, index: terminalSerial, title: title, cwd: cwd,
+                                                     cols: preferredCols, rows: preferredRows,
+                                                     attached: info["attached"] as? Bool ?? true))
                         if activeTermID == nil { activeTermID = id }
-                    }
-                case "renamed":
-                    guard let id = (ev["termId"] as? NSNumber)?.uint32Value,
-                          let idx = terminals.firstIndex(where: { $0.id == id }) else { continue }
-                    if let title = ev["title"] as? String, !title.isEmpty {
-                        terminals[idx].title = title
-                    }
-                    if let cwd = ev["cwd"] as? String, !cwd.isEmpty {
-                        terminals[idx].cwd = cwd
                     }
                 case "output":
                     guard let id = (ev["termId"] as? NSNumber)?.uint32Value else { continue }
@@ -1048,9 +1060,14 @@ final class ToolService {
                     if item.isTerminal {
                         cleanupStagedUpload(for: item.id)
                     }
-                case "mkdirResult":
-                    if ev["ok"] as? Bool == false, let err = ev["error"] as? String {
-                        fileError = err
+                case "mkdirResult", "renameResult", "deleteResult":
+                    if ev["ok"] as? Bool == false {
+                        let detail = ev["error"] as? String ?? "被控端未能完成文件操作"
+                        fileError = detail
+                        fileUiError = CoreClient.resolveUiError(code: RCErrorCodes.toolFileTransferFailed, detail: detail)
+                    } else if let path = ev["path"] as? String, let id = owner,
+                              (path as NSString).deletingLastPathComponent == currentPath {
+                        fileList(sessionID: id, path: currentPath)
                     }
                 default:
                     break

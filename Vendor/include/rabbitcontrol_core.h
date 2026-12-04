@@ -11,12 +11,13 @@
 extern "C" {
 #endif
 
-/// 返回核心库版本字符串。返回值由 Rust 侧分配,用后必须 `rc_string_free` 释放。
-char *rc_core_version(void);
-
-/// 立即更新当前进程的原生调试日志开关，适用于正在运行的会话。
+// Optional capabilities advertised by this build to mobile callers.
+#define RC_HAS_RUNTIME_CONNECTION_MODE 1
 #define RC_HAS_DEBUG_LOG_SET_ENABLED 1
 void rc_debug_log_set_enabled(bool enabled);
+
+/// 返回核心库版本字符串。返回值由 Rust 侧分配,用后必须 `rc_string_free` 释放。
+char *rc_core_version(void);
 
 /// 返回核心库完整构建与协议版本元数据 JSON 字符串(camelCase 字段:
 /// coreVersion / gitCommit / buildTimestamp / sessionProtocolVersion /
@@ -27,11 +28,38 @@ char *rc_core_build_info_json(void);
 /// 释放 Rust 侧分配的字符串(NULL 安全)。
 void rc_string_free(char *ptr);
 
-/// 启动局域网发现后台线程(幂等)。返回 1=已启动,0=参数非法。
+/// 启动局域网发现实例(幂等)。在 iOS 上默认采用纯被动融合模式(不打开原始 UDP 多播/5353 套接字,
+/// 无需 `com.apple.developer.networking.multicast` 授权),搭配宿主 Bonjour (`NWBrowser` + `dnssd`)
+/// 外部注入接口使用。返回 1=已启动,0=参数非法。
 int32_t rc_lan_discovery_start(uint64_t instance_id, const char *device_name);
 
-/// 停止局域网发现线程(幂等)。
+/// 按显式配置启动局域网发现(幂等)。
+/// JSON 参数:{"instance_id": u64, "device_name": "...", "enable_multicast"?: bool,
+/// "enable_mdns"?: bool, "enable_active_probe"?: bool}。
+/// 在 iOS 目标上为 100% 满足无 multicast 授权红线，固定强制启用纯被动融合模式（忽略开启多播/内置 mDNS 的选项）。
+/// 返回 1=已启动,0=参数非法。
+int32_t rc_lan_discovery_start_with_options(const char *json);
+
+/// 停止局域网发现实例(幂等)。iOS 纯被动模式下零阻塞；非被动模式会在锁外等待后台发现线程退出。
 void rc_lan_discovery_stop(void);
+
+/// 注入或刷新一条由宿主原生框架(如 iOS `NWBrowser` + `dnssd` 发现 `_rabbitcontrol._udp`)解析得到的局域网在线节点。
+/// JSON 参数:{"instance_id": u64, "name": "...", "addr"?: "ip:port", "addrs"?: ["ip:port", ...],
+/// "requires_password"?: bool, "device_id"?: "9位设备码"}（容忍 `"addrs": null`）。
+/// 注意：事件常驻租约不受多播心跳 TTL 淘汰，宿主切网调用 `rc_lan_clear_and_refresh` / `rc_lan_discovery_stop`
+/// 时须递增本地代际并丢弃切网前在途的异步 `dnssd` 回调，防止旧子网地址回写。
+/// 返回 1=已写入,0=未启动/参数非法/无合法地址。
+int32_t rc_lan_upsert_external_peer(const char *json);
+
+/// 摘除一条由宿主外部注入的局域网节点(收到 Bonjour Goodbye / `NWBrowser` Remove 时调用)。
+void rc_lan_remove_external_peer(uint64_t instance_id);
+
+/// 切网后清空局域网发现缓存并刷新活跃发现通道(幂等)。
+void rc_lan_clear_and_refresh(void);
+
+/// 按 9 位设备码查询全部已发现的局域网直连候选地址,返回 JSON 字符串数组 `["ip:port", ...]`。
+/// 入参为 `NULL`、未启动发现或无匹配时返回 `"[]"`。用后必须 `rc_string_free` 释放。
+char *rc_lan_lookup_addrs_json(const char *device_id);
 
 /// 当前在线局域网节点快照,JSON 数组字符串,字段:
 /// instance_id(u64)/ name(string)/ addr(string)/ requires_password(bool)/ device_id(string?)。
@@ -113,6 +141,10 @@ char *rc_session_close(const char *json);
 /// 注册 Apple 媒体通路(VT 解码器+帧泵渲染器),幂等,返回 1 成功。
 /// App 启动时调用一次;来自 rabbitcontrol-apple-media 仓(合并进本 xcframework)。
 int rc_apple_media_init(void);
+#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_SIMULATOR_VERSION_MIN_REQUIRED__)
+#define RC_HAS_IOS_AUDIO_RECOVERY 1
+void rc_apple_audio_output_set_active(bool active);
+#endif
 void rc_apple_clipboard_reset(void);
 int rc_apple_clipboard_send(const char *json_text);
 char *rc_apple_clipboard_take(void);
@@ -138,6 +170,22 @@ char *rc_apple_media_frame_take(void);
 
 /// 释放帧(仅限 rc_apple_media_frame_take / rc_apple_media_frame_take_raw 取走的 ptr,每帧一次)。
 void rc_apple_media_frame_release(uint64_t ptr);
+
+// ── 网络接口发现（iOS / macOS 宿主独立适配，可在 rc_apple_media_init 前调用）──
+
+/// 推送宿主侧采集的活跃非回环网络接口快照 JSON 数组，供核心层四层网卡分类与 P2P 物理旁路使用。
+///
+/// 字段（camelCase）：`name` / `index?`（非零 ifIndex）/ `ipv4s?`（允许缺省或 `null`）/
+/// `globalIpv6s?`（允许缺省或 `null`）/
+/// `kindHint?`（`"physical"` | `"overlay_vpn"` | `"proxy_fake_tun"` | `"container_bridge"`）。
+/// 建议在应用启动与 `NWPathMonitor` 网络变化回调时推送；返回 `1` 成功、`0` 参数非法。
+/// 若条目仅提供 `name`/`index`/`kindHint` 而未填写 IP，`apple-media` 会自动通过实时 `getifaddrs`
+/// 按接口名/索引补全活跃单播地址；显式推送 `"[]"` 表示离线空覆盖直至调用 `rc_net_iface_clear_snapshot`。
+/// 若未调用或已清除，自动回退 `apple-media` 内置 POSIX `getifaddrs` + `if_nametoindex` 实时枚举。
+int32_t rc_net_iface_set_snapshot_json(const char *json);
+
+/// 清除宿主侧推送的网络接口快照，恢复内置 `getifaddrs` 实时枚举。
+void rc_net_iface_clear_snapshot(void);
 
 // ── 出站网络代理（进程级全局配置，可在 rc_runtime_init 前调用）──
 
@@ -175,8 +223,6 @@ char *rc_signal_request_wol(const char *target_device_id, uint32_t timeout_ms);
 /// 运行时未初始化或信令未启动时返回 "{}"。
 /// 返回值由 Rust 侧分配，用后必须 `rc_string_free` 释放。
 char *rc_signal_wol_capable_snapshot_json(void);
-/// connection_mode 接受 "auto"（默认）、"p2p_only"、"tcp_relay"。旧调用方的 force_relay=true 优先。
-#define RC_HAS_RUNTIME_CONNECTION_MODE 1
 char *rc_runtime_connect(const char *json);
 
 // ── 工具通道(文件/终端/端口映射;所有返回字符串均须 `rc_string_free` 释放)──
