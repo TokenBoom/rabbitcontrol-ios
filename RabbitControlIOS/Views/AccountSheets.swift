@@ -300,7 +300,7 @@ struct ServerConfigSheet: View {
                                 showsDot: false
                             )
                         }
-                        Text(verbatim: "\(auth.serverTarget.host):\(auth.serverTarget.effectiveAPIPort)")
+                        Text(verbatim: auth.serverTarget.displayAddress)
                             .font(.caption.monospaced())
                             .foregroundStyle(RCColor.textSecondary)
                             .lineLimit(1)
@@ -417,7 +417,7 @@ struct ServerConfigSheet: View {
                                     .background(RCColor.online.opacity(0.14), in: Capsule())
                             }
                         }
-                        Text(verbatim: "\(server.target.host):\(server.target.effectiveAPIPort) · \(server.target.useHTTPS ? "HTTPS" : "HTTP")")
+                        Text(verbatim: "\(server.target.displayAddress) · \(server.target.useHTTPS ? "HTTPS" : "HTTP")")
                             .font(.caption.monospaced())
                             .foregroundStyle(RCColor.textSecondary)
                             .lineLimit(1)

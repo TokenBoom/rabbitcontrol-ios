@@ -23,6 +23,7 @@ final class AuthService {
         var effectiveSignalPort: UInt16 { signalPort ?? 21116 }
         var effectiveRelayPort: UInt16 { relayPort ?? 21117 }
         var serverKey: String { "\(host):\(effectiveAPIPort):\(useHTTPS)" }
+        var displayAddress: String { NetworkAddress.hostPort(host, port: effectiveAPIPort) }
         var payload: [String: Any] {
             var data: [String: Any] = ["server_host": host, "api_port": effectiveAPIPort, "use_https": useHTTPS]
             data["ca_cert_pem"] = caCertPem

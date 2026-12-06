@@ -360,7 +360,7 @@ struct LoginServerSetupView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                resultRow("地址", value: "\(target.host):\(target.effectiveAPIPort)", monospaced: true)
+                resultRow("地址", value: target.displayAddress, monospaced: true)
                 resultRow(
                     "协议",
                     value: target.useHTTPS

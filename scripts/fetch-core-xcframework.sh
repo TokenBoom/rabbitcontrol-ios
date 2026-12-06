@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
-# 安装随 iOS 交付、已锁定 SHA-256 的移动内核至 Vendor/RabbitControlCore.xcframework。
+# 从 GitHub Release 下载锁定版本的预编译 RabbitControlCore.xcframework，按锁定的 SHA-256 校验后
+# 解压至 Vendor/RabbitControlCore.xcframework。本地无需 Rust 工具链，仓库也不存放二进制归档。
 #
 # 用法:
 #   ./scripts/fetch-core-xcframework.sh [--force] [--sync-headers]
 #
 # 参数:
-#   --force         忽略本地已缓存的同 SHA-256 版本，强制重新解压
+#   --force         忽略本地已缓存的同 SHA-256 版本，强制重新下载解压
 #   --sync-headers  同时将 xcframework 内的 FFI 头文件同步到 Vendor/include/
 #
 # 环境变量:
 #   RC_CORE_REPO    目标 GitHub 仓库（默认 TokenBoom/rabbitcontrol-core）
-#   RC_CORE_TAG     显式选择其他 Release 做兼容性测试（如 v0.2.53 或 latest）
+#   RC_CORE_TAG     显式选择其他 Release 做兼容性测试（如 v0.2.57 或 latest），按该 Release 附带的 .sha256 校验
 #   RC_CORE_ARCHIVE 本地构建的 xcframework.tar.gz，也可用 git config --local rabbitcontrol.coreArchive 设置
 #   GH_TOKEN / GITHUB_TOKEN  可选令牌（公开仓库无需配置，CI 中传入可避免限流）
 set -euo pipefail
+
+# 锁定的内核 Release 与其 iOS 归档 SHA-256（见该 Release 的 platform-ios.json）。
+# 升级内核时同步修改这两项，再执行 `just sync-core` 更新 Vendor/include/ 头文件。
+PINNED_CORE_TAG="v0.2.62"
+PINNED_SHA="93b5498780644f278344efc26a48508343589226ce667d1f2bd9081d64538f93"
 
 FORCE=0
 SYNC_HEADERS=0
@@ -22,7 +28,7 @@ for arg in "$@"; do
         --force) FORCE=1 ;;
         --sync-headers) SYNC_HEADERS=1 ;;
         -h|--help)
-            sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -42,16 +48,17 @@ if [[ -z "$LOCAL_ARCHIVE" && -z "${RC_CORE_TAG:-}" && -z "${RC_CORE_REPO:-}" ]];
 fi
 
 CORE_REPO="${RC_CORE_REPO:-TokenBoom/rabbitcontrol-core}"
-CORE_TAG="${RC_CORE_TAG:-latest}"
+if [[ -z "${RC_CORE_TAG:-}" && -z "${RC_CORE_REPO:-}" ]]; then
+    CORE_TAG="$PINNED_CORE_TAG"
+    EXPECTED_SHA="$PINNED_SHA"
+else
+    CORE_TAG="${RC_CORE_TAG:-latest}"
+    EXPECTED_SHA=""
+fi
+RELEASE_DESC="core $CORE_TAG"
 ARCHIVE_NAME="RabbitControlCore.xcframework.tar.gz"
 CHECKSUM_NAME="${ARCHIVE_NAME}.sha256"
 META_NAME="platform-ios.json"
-
-PINNED_ARCHIVE="$VENDOR_DIR/Packages/core-0.2.53-mobile.3.xcframework.tar.gz"
-PINNED_SHA="a91343ac2119347bd4768f2db115f8673e1616e49d387ba0057b8c91465d7b5a"
-if [[ -z "$LOCAL_ARCHIVE" && -z "${RC_CORE_TAG:-}" && -z "${RC_CORE_REPO:-}" ]]; then
-    LOCAL_ARCHIVE="$PINNED_ARCHIVE"
-fi
 
 if [[ "$CORE_TAG" == "latest" ]]; then
     BASE_URL="https://github.com/${CORE_REPO}/releases/latest/download"
@@ -77,34 +84,12 @@ if [[ -n "$LOCAL_ARCHIVE" ]]; then
     ARCHIVE_PATH="$LOCAL_ARCHIVE"
     EXPECTED_SHA="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{print $1}')"
     RELEASE_DESC="本地构建 $(basename "$LOCAL_ARCHIVE")"
-    if [[ "$LOCAL_ARCHIVE" == "$PINNED_ARCHIVE" && "$EXPECTED_SHA" != "$PINNED_SHA" ]]; then
-        echo "error: 随附的移动内核校验失败: $LOCAL_ARCHIVE" >&2
-        exit 1
-    fi
-else
+elif [[ -z "$EXPECTED_SHA" ]]; then
     curl -fsSL --retry 3 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o "$TMP_DIR/$CHECKSUM_NAME" "${BASE_URL}/${CHECKSUM_NAME}"
     EXPECTED_SHA="$(awk 'NR==1 {print tolower($1)}' "$TMP_DIR/$CHECKSUM_NAME")"
-    RELEASE_DESC="$CORE_TAG"
-fi
-if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
-    echo "error: 远端校验文件格式异常: ${BASE_URL}/${CHECKSUM_NAME}" >&2
-    exit 1
-fi
-
-if [[ -z "$LOCAL_ARCHIVE" ]] && curl -fsSL --retry 2 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o "$TMP_DIR/$META_NAME" "${BASE_URL}/${META_NAME}" 2>/dev/null; then
-    PARSED_DESC="$(python3 - "$TMP_DIR/$META_NAME" <<'PY' 2>/dev/null || true
-import json, pathlib, sys
-d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-core_tag = d.get("coreTag") or ""
-media_ver = d.get("version") or ""
-if core_tag and media_ver:
-    print(f"core {core_tag} / apple-media v{media_ver}")
-elif core_tag:
-    print(core_tag)
-PY
-)"
-    if [[ -n "$PARSED_DESC" ]]; then
-        RELEASE_DESC="$PARSED_DESC"
+    if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "error: 远端校验文件格式异常: ${BASE_URL}/${CHECKSUM_NAME}" >&2
+        exit 1
     fi
 fi
 
@@ -122,6 +107,7 @@ sync_include_headers() {
     fi
 }
 
+# 命中缓存时不访问网络：锁定版本只比对本地戳记与锁定的 SHA-256。
 if [[ "$FORCE" -eq 0 && -f "$XCF_DIR/Info.plist" && -f "$STAMP_FILE" ]]; then
     LOCAL_SHA="$(tr -d '[:space:]' < "$STAMP_FILE" | tr '[:upper:]' '[:lower:]')"
     if [[ "$LOCAL_SHA" == "$EXPECTED_SHA" ]]; then
@@ -134,12 +120,34 @@ if [[ "$FORCE" -eq 0 && -f "$XCF_DIR/Info.plist" && -f "$STAMP_FILE" ]]; then
 fi
 
 if [[ -z "$LOCAL_ARCHIVE" ]]; then
+    if curl -fsSL --retry 2 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o "$TMP_DIR/$META_NAME" "${BASE_URL}/${META_NAME}" 2>/dev/null; then
+        PARSED_DESC="$(python3 - "$TMP_DIR/$META_NAME" <<'PY' 2>/dev/null || true
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+core_tag = d.get("coreTag") or ""
+media_ver = d.get("version") or ""
+if core_tag and media_ver:
+    print(f"core {core_tag} / apple-media v{media_ver}")
+elif core_tag:
+    print(core_tag)
+PY
+)"
+        if [[ -n "$PARSED_DESC" ]]; then
+            RELEASE_DESC="$PARSED_DESC"
+        fi
+    fi
+
     echo "↓ 正在从 ${CORE_REPO} (${RELEASE_DESC}) 下载 ${ARCHIVE_NAME}…"
-    curl -fsSL --retry 3 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o "$ARCHIVE_PATH" "${BASE_URL}/${ARCHIVE_NAME}"
-    (
-        cd "$TMP_DIR"
-        shasum -a 256 -c "$CHECKSUM_NAME"
-    )
+    PROGRESS_ARGS=(-s)
+    if [[ -t 2 ]]; then
+        PROGRESS_ARGS=(--progress-bar)
+    fi
+    curl -fSL --retry 3 "${PROGRESS_ARGS[@]}" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o "$ARCHIVE_PATH" "${BASE_URL}/${ARCHIVE_NAME}"
+    ACTUAL_SHA="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{print $1}')"
+    if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+        echo "error: ${ARCHIVE_NAME} SHA-256 校验失败（期望 ${EXPECTED_SHA}，实际 ${ACTUAL_SHA}）" >&2
+        exit 1
+    fi
 fi
 
 mkdir -p "$TMP_DIR/extracted" "$VENDOR_DIR"

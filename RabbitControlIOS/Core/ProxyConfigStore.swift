@@ -70,7 +70,7 @@ final class ProxyConfigStore {
             case .manual:
                 let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cleanHost.isEmpty else { return proxyProtocol.rawValue.uppercased() }
-                return "\(proxyProtocol.rawValue.uppercased()) \(cleanHost):\(port)"
+                return "\(proxyProtocol.rawValue.uppercased()) \(NetworkAddress.hostPort(cleanHost, port: port))"
             }
         }
 

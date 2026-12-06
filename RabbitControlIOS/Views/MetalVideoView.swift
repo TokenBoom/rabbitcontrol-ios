@@ -122,6 +122,10 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         super.init()
     }
 
+    func configure(_ view: MTKView) {
+        renderer?.configure(view: view)
+    }
+
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     private static let previewQueue = DispatchQueue(label: "com.rabbitcontrol.preview", qos: .utility)
@@ -229,6 +233,7 @@ struct MetalVideoView: UIViewRepresentable {
         view.isPaused = false
         view.contentMode = .scaleAspectFit
         view.colorPixelFormat = .bgra8Unorm
+        context.coordinator.renderer.configure(view)
 
         let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.onPinch(_:)))
         pinch.delegate = context.coordinator

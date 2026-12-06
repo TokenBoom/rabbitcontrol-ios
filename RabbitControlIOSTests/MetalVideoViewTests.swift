@@ -28,6 +28,32 @@ struct MetalVideoViewTests {
     }
 
     @MainActor
+    @Test("渲染器拒绝设备或像素格式不一致的视图，configure(view:) 统一为渲染器设备与 BGRA8Unorm")
+    func rendererConfiguresViewBeforeDrawing() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let renderer = try #require(RCMetalRenderer(device: device))
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIViewController()
+        let view = MTKView(frame: CGRect(x: 0, y: 0, width: 64, height: 64), device: device)
+        view.isPaused = true
+        view.colorPixelFormat = .rgba16Float
+        host.view.addSubview(view)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        var buffer: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &buffer) == kCVReturnSuccess)
+        let frame = try #require(buffer)
+        #expect(!renderer.draw(frame: frame, in: view, viewport: view.bounds))
+        renderer.configure(view: view)
+        #expect(view.device === device)
+        #expect(view.colorPixelFormat == .bgra8Unorm)
+        #expect(view.framebufferOnly)
+        #expect(renderer.draw(frame: frame, in: view, viewport: view.bounds))
+    }
+
+    @MainActor
     @Test("竖屏 1x 按手机宽度等比显示完整桌面，仅上下留黑")
     func portraitFitsWidth() {
         let zoom = ZoomPanState()

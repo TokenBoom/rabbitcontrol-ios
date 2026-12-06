@@ -874,6 +874,18 @@ struct SessionConnectionPage: View {
                 if let ip = session.remoteIP {
                     LabeledContent("对端地址", value: ip)
                 }
+                if let diagnostics = session.networkDiagnostics {
+                    if let nat = diagnostics.selfNatSummary { LabeledContent("本端 NAT", value: nat) }
+                    if let nat = diagnostics.peerNatSummary { LabeledContent("对端 NAT", value: nat) }
+                    if let direct = diagnostics.directSummary {
+                        LabeledContent("直连诊断", value: direct.text)
+                        if let detail = direct.detail {
+                            Text(detail)
+                                .font(.caption2)
+                                .foregroundStyle(RCColor.textSecondary)
+                        }
+                    }
+                }
             } header: {
                 Text("当前链路")
             }

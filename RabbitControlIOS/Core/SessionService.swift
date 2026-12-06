@@ -52,6 +52,7 @@ final class SessionService {
     private(set) var peerCertFingerprint: String?
     private(set) var localIP: String?
     private(set) var remoteIP: String?
+    private(set) var networkDiagnostics: NetworkDiagnostics?
     private(set) var audioMuted = false
     private var playbackActive = false
     private var audioInterrupted = false
@@ -781,6 +782,7 @@ final class SessionService {
         peerCertFingerprint = nil
         localIP = nil
         remoteIP = nil
+        networkDiagnostics = nil
         audioMuted = false
         clearClipboard()
         display = nil
@@ -997,6 +999,10 @@ final class SessionService {
                     fallbackTransport: activeTransport
                 )
             }
+        case "network_diagnostics":
+            if let data {
+                networkDiagnostics = NetworkDiagnostics.decode(from: data)
+            }
         case "display_config":
             if let data, let decoded = DisplayConfig.decode(from: data) {
                 display = decoded
@@ -1040,6 +1046,7 @@ final class SessionService {
             let att = (data?["attempt"] as? NSNumber)?.intValue ?? 1
             let maxAtt = (data?["max_attempts"] as? NSNumber)?.intValue ?? 8
             let reason = data?["reason"] as? String ?? "连接中断，正在重连…"
+            networkDiagnostics = nil
             state = .reconnecting(attempt: att, maxAttempts: maxAtt, reason: reason)
         case "media_state":
             if let paused = data?["paused"] as? Bool {

@@ -7,7 +7,7 @@ import Testing
 
 struct CoreV020SyncTests {
 
-    @Test("核心版本与 CoreBuildInfo ABI 元数据对齐 v0.2.53+ / ABI v2 / Spec v1.0.1")
+    @Test("核心版本与 CoreBuildInfo ABI 元数据对齐 v0.2.62+ / ABI v2 / Spec v1.0.1")
     func coreVersionAndBuildInfoRoundtrip() throws {
         let ver = CoreClient.coreVersion
         #expect(!ver.isEmpty && ver != "unknown" && ver != "0.1.0")
@@ -15,7 +15,7 @@ struct CoreV020SyncTests {
         #expect(parts.count == 3)
         if parts.count == 3 {
             let tuple = (parts[0], parts[1], parts[2])
-            #expect(tuple >= (0, 2, 53))
+            #expect(tuple >= (0, 2, 62))
         }
         #expect(RCErrorCodes.specVersion == "1.0.1")
 

@@ -434,7 +434,7 @@ final class RuntimeService {
             // 去除 IPv6 scope 后缀（如 %en0）
             let cleanIP = rawIP.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawIP
             if isMonitoredRouteInterface(name: name, address: cleanIP) {
-                entries.insert("\(name)=\(cleanIP)")
+                entries.insert("\(name)=\(NetworkAddress.ipv6Prefix64(cleanIP) ?? cleanIP)")
             }
         }
         return entries.sorted()

@@ -112,7 +112,7 @@ struct LoginView: View {
     }
 
     private var currentServerAddress: String {
-        "\(auth.serverTarget.host):\(auth.serverTarget.effectiveAPIPort)"
+        auth.serverTarget.displayAddress
     }
 
     /// 服务器菜单列表，保证当前服务器一定在列。

@@ -61,7 +61,7 @@ targets:
           - "Generated/**"
     dependencies:
       - target: RabbitControlSpec
-      # rabbitcontrol-core 预编译移动端 FFI 静态库,由 scripts/fetch-core-xcframework.sh 从锁定归档解压(静态链接,不嵌入)
+      # rabbitcontrol-core 预编译移动端 FFI 静态库,由 scripts/fetch-core-xcframework.sh 从锁定的 Release 下载解压(静态链接,不嵌入)
       - framework: Vendor/RabbitControlCore.xcframework
         embed: false
       # VideoToolbox 解码链路依赖的系统框架(rc-decode-vt 手工 FFI)

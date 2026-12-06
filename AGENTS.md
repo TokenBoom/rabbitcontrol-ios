@@ -6,6 +6,7 @@
 - 全部测试：`xcodebuild test`（同上参数），或 `just test`；iPad 专属 UI 测试需在 iPad 模拟器上运行（iPhone 上会跳过）。
 - 结果查看：`xcrun xcresulttool get test-results summary --path <bundle>.xcresult`；截图附件导出：`xcrun xcresulttool export attachments --path <bundle>.xcresult --output-path <dir>`。
 - CI 以 `SWIFT_TREAT_WARNINGS_AS_ERRORS=YES` 构建，本地提交前用同一参数跑一遍；新版 Swift 可能引入新警告（如 `#SendableMetatypes`），本地不报错不代表 CI 能过。
+- 升级内核：改 `scripts/fetch-core-xcframework.sh` 的 `PINNED_CORE_TAG` / `PINNED_SHA`（取目标 Release 的 `platform-ios.json`），再 `just sync-core` 同步头文件；仓库不存放二进制归档，FFI 能力宏（`RC_HAS_*`）以随包头文件为准。
 - `project.yml` 中的 `CADisableMinimumFrameDurationOnPhone` 不要删除：缺少它时 ProMotion iPhone 的视频渲染被限制在 60Hz，90 / 120fps 档位失效（`AppBundleTests` 有校验）。
 
 ## 模拟器注意事项

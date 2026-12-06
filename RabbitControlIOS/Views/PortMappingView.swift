@@ -131,7 +131,7 @@ struct PortMappingView: View {
                             .padding(.vertical, 2)
                             .background(statusColor(for: rule).opacity(0.12), in: Capsule())
                     }
-                    Text(":\(rule.localPort) → \(rule.targetAddr):\(rule.targetPort)")
+                    Text(":\(rule.localPort) → \(NetworkAddress.hostPort(rule.targetAddr, port: rule.targetPort))")
                         .font(.footnote.monospaced())
                         .foregroundStyle(rule.enabled ? RCColor.textSecondary : RCColor.textDisabled)
                     if rule.enabled || rule.bytesTx > 0 || rule.bytesRx > 0 {

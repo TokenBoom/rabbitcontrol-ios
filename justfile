@@ -3,11 +3,11 @@
 default:
     @just --list
 
-# 安装 SHA-256 锁定的移动内核包（命中缓存时跳过解压）
+# 下载并安装 SHA-256 锁定的内核 Release xcframework（命中缓存时不访问网络）
 fetch-core:
     ./scripts/fetch-core-xcframework.sh
 
-# 强制重新解压锁定的 xcframework 并同步 Vendor/include/ 头文件
+# 强制重新下载锁定的 xcframework 并同步 Vendor/include/ 头文件
 sync-core:
     ./scripts/fetch-core-xcframework.sh --force --sync-headers
 
