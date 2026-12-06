@@ -69,6 +69,8 @@ testflight team="XLH6BHWSX2": fetch-core
     #!/usr/bin/env bash
     set -euo pipefail
     if command -v xcodegen >/dev/null 2>&1; then xcodegen generate; fi
+    # 记录上传开始时间，分发时只认领这之后上传的构建
+    TF_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     TMP_EXP="$(mktemp -t rc-tf-export).plist"
     trap 'rm -f "$TMP_EXP"' EXIT
     printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' '<plist version="1.0"><dict><key>method</key><string>app-store-connect</string><key>destination</key><string>upload</string><key>signingStyle</key><string>automatic</string><key>teamID</key><string>{{team}}</string><key>manageAppVersionAndBuildNumber</key><true/></dict></plist>' > "$TMP_EXP"
@@ -88,6 +90,9 @@ testflight team="XLH6BHWSX2": fetch-core
         -exportOptionsPlist "$TMP_EXP" \
         -exportPath DerivedData/TestFlightExport \
         -allowProvisioningUpdates
+    # 等待苹果处理完成后：确保外部测试组与测试员存在、加入构建、填写测试说明并提交 Beta 审核。
+    # 测试员邮箱在 ~/.appstoreconnect/testflight-testers.txt（每行一个，不入库）。
+    python3 scripts/testflight-distribute.py --since "$TF_SINCE"
 
 # 删除生成的工程
 clean:

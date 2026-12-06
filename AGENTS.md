@@ -16,6 +16,12 @@
 - 模拟器钥匙串里残留的本地应用锁会让非 mock 启动停在解锁页。
 - 手动 `simctl launch` / `simctl io screenshot` 前先 `xcrun simctl bootstatus <udid> -b`：测试结束后模拟器可能已关机，直接执行会报 Shutdown 或卡住。
 
+## TestFlight 发布
+
+- `just testflight`：归档、上传，然后自动运行 `scripts/testflight-distribute.py`：等待苹果处理完成，确保外部测试组「RabbitControl 外部测试」与测试员存在，把新构建加入组内、以最近提交信息填写测试说明、提交 Beta 审核。首次外部测试需苹果审核（通常数小时到一天），之后同组新版本一般几分钟内自动通过。
+- 凭证在 `~/.appstoreconnect/testflight-automation.env`（Admin 角色团队密钥 `78VKHD4WUZ`，私钥在同目录 `private_keys/`，只能下载一次，不要删除）；测试员邮箱在 `~/.appstoreconnect/testflight-testers.txt`，两者都不入库。新增测试员直接追加到该文件。
+- Beta 审核联系信息（联系人、电话、邮箱）已填在 App Store Connect；缺失时提交审核会报 `Missing required information`。
+
 ## 界面约定
 
 - 「我的」及其子页面共用 `Views/SettingsComponents.swift`（图标磁贴、设置行、状态胶囊、页头、品牌背景）与 `ProfileRoute`；新增设置入口时在 `ProfileRoute` 中补齐标题、图标、色调与无障碍标识。
