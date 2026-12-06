@@ -44,6 +44,8 @@ targets:
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UIRequiresFullScreen: true
+        # ProMotion iPhone 默认把 CADisplayLink / MTKView 限制在 60Hz；声明后 90 / 120fps 视频流才能按屏幕高刷呈现
+        CADisableMinimumFrameDurationOnPhone: true
         NSBonjourServices:
           - _rabbitcontrol._udp
         UIApplicationSceneManifest:

@@ -9,10 +9,52 @@ final class RabbitControlIOSUITests: XCTestCase {
     }
 
     @MainActor private func launch() -> XCUIApplication {
+        XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
         app.launchArguments = ["-uiTestingMockAuth"]
         app.launch()
         return app
+    }
+
+    /// 未登录且尚未配置服务器的首次启动参数（仅覆盖本次启动的参数域，不改动持久化数据）。
+    private let firstRunArguments = ["-auth.session", "signed-out", "-auth.savedServers", "", "-auth.serverTarget", ""]
+
+    /// 首次启动先停在服务器引导；模拟器选用本机调试服务后进入登录表单。
+    @MainActor private func continueWithLocalServer(_ app: XCUIApplication) -> XCUIElement {
+        let useLocal = app.buttons["login.server.useLocal"]
+        XCTAssertTrue(useLocal.waitForExistence(timeout: 5))
+        useLocal.tap()
+        let submit = app.buttons["login.submit"]
+        XCTAssertTrue(submit.waitForExistence(timeout: 5))
+        return submit
+    }
+
+    /// 从品牌区服务器胶囊菜单中选择指定项。
+    @MainActor private func chooseServerMenuItem(_ title: String, in app: XCUIApplication) {
+        app.buttons["login.serverMenu"].tap()
+        let item = app.buttons[title]
+        XCTAssertTrue(item.waitForExistence(timeout: 5))
+        item.tap()
+    }
+
+    /// 点设备行进入详情页并等待目标控件出现：启动后首帧偶发吞掉点击，未进入详情时重试一次。
+    @MainActor private func openDevice(_ id: String, waitFor identifier: String, in app: XCUIApplication) -> XCUIElement {
+        let row = app.buttons["device.\(id)"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        let target = app.buttons[identifier]
+        if !target.waitForExistence(timeout: 3), row.exists, row.isHittable {
+            row.tap()
+        }
+        XCTAssertTrue(target.waitForExistence(timeout: 5))
+        return target
+    }
+
+    @MainActor private func tapRow(_ id: String, in app: XCUIApplication) {
+        let row = app.buttons[id]
+        _ = row.waitForExistence(timeout: 3)
+        for _ in 0..<4 where !(row.exists && row.isHittable) { app.swipeUp() }
+        row.tap()
     }
 
     @MainActor func testBottomTabsUseStandardFullWidthSize() throws {
@@ -39,13 +81,13 @@ final class RabbitControlIOSUITests: XCTestCase {
         let connect = app.buttons["assist.connect"]
         XCTAssertTrue(connect.waitForExistence(timeout: 5))
         XCTAssertFalse(connect.isEnabled)
+        // 协助页是底部 Tab,底栏在协助页可见、进会话后隐藏
+        XCTAssertTrue(app.buttons["tab.我的设备"].exists)
         capture("assist-page", app: app)
         let target = app.textFields["assist.partnerID"]
         target.tap(); target.typeText("123")
         app.buttons["清除连接目标"].tap()
         XCTAssertEqual(target.value as? String, "九位设备 ID 或 IP:端口")
-        // 协助页是底部 Tab,底栏在协助页可见、进会话后隐藏
-        XCTAssertTrue(app.buttons["tab.我的设备"].exists)
         let field = app.textFields["assist.partnerID"]
         field.tap(); field.typeText("127.0.0.1:9901\n")
         let exit = app.buttons["session.exit"]
@@ -97,11 +139,25 @@ final class RabbitControlIOSUITests: XCTestCase {
 
     @MainActor func testSignedOutRequiresLoginAndServerValidation() {
         let app = XCUIApplication()
-        app.launchArguments = ["-auth.session", "signed-out"]
+        app.launchArguments = firstRunArguments
         app.launch()
-        XCTAssertTrue(app.buttons["login.submit"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["login.submit"].isEnabled)
+
+        // 首次使用先连接服务器：非法地址不可检测，粘贴完整地址可识别协议与端口
+        let address = app.textFields["login.server.address"]
+        XCTAssertTrue(address.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["tab.我的"].exists)
+        let probe = app.buttons["login.server.probe"]
+        XCTAssertFalse(probe.isEnabled)
+        capture("login-server-setup", app: app)
+        address.tap()
+        address.typeText("bad host")
+        XCTAssertFalse(probe.isEnabled)
+        app.buttons["login.server.clearAddress"].tap()
+        address.typeText("https://rc.example.com:8443/")
+        XCTAssertTrue(probe.isEnabled)
+
+        let submit = continueWithLocalServer(app)
+        XCTAssertFalse(submit.isEnabled)
         capture("login-page", app: app)
 
         // 校验邮箱清理、明密文切换与注册强度反馈
@@ -120,7 +176,7 @@ final class RabbitControlIOSUITests: XCTestCase {
         XCTAssertTrue(plainPass.waitForExistence(timeout: 2))
         XCTAssertEqual(plainPass.value as? String, "short1")
         XCTAssertTrue(app.buttons["login.submit"].isEnabled)
-        app.buttons["login.switchMode"].tap()
+        app.buttons["login.tab.register"].tap()
         XCTAssertFalse(app.buttons["login.submit"].isEnabled)
         XCTAssertTrue(app.otherElements["login.passwordStrength"].exists || app.staticTexts["login.passwordStrength"].exists)
         plainPass.tap()
@@ -128,7 +184,13 @@ final class RabbitControlIOSUITests: XCTestCase {
         XCTAssertTrue(app.buttons["login.submit"].isEnabled)
         capture("register-page-filled", app: app)
 
-        app.buttons["服务器设置"].tap()
+        // 服务器胶囊：内联添加服务器可返回登录，管理服务器打开完整的服务器管理面板
+        chooseServerMenuItem("添加服务器", in: app)
+        XCTAssertTrue(app.textFields["login.server.address"].waitForExistence(timeout: 5))
+        app.buttons["login.server.back"].tap()
+        XCTAssertTrue(app.buttons["login.submit"].waitForExistence(timeout: 5))
+
+        chooseServerMenuItem("管理服务器", in: app)
         let addServer = app.buttons["server.add"]
         XCTAssertTrue(addServer.waitForExistence(timeout: 5))
         addServer.tap()
@@ -148,7 +210,7 @@ final class RabbitControlIOSUITests: XCTestCase {
         let app = launch()
         app.buttons["tab.我的"].tap()
         capture("profile-page", app: app)
-        app.buttons["profile.修改密码"].tap()
+        tapRow("profile.修改密码", in: app)
         XCTAssertTrue(app.secureTextFields.firstMatch.waitForExistence(timeout: 5))
         XCTAssertEqual(app.secureTextFields.count, 3)
         XCTAssertFalse(app.buttons["确定"].isEnabled)
@@ -158,8 +220,7 @@ final class RabbitControlIOSUITests: XCTestCase {
 
     @MainActor func testEndFromControlHubReturnsToDevice() {
         let app = launch()
-        app.buttons["device.mac-mini"].tap()
-        let desktop = app.buttons["detail.enterDesktop"]
+        let desktop = openDevice("mac-mini", waitFor: "detail.enterDesktop", in: app)
         desktop.tap()
         let controls = app.buttons["session.controlCenter"]
         XCTAssertTrue(controls.waitForExistence(timeout: 8))
@@ -182,14 +243,16 @@ final class RabbitControlIOSUITests: XCTestCase {
 
     @MainActor func testWatchSessionDoesNotExposeControlTools() {
         let app = launch()
-        app.buttons["device.mac-mini"].tap()
-        app.buttons["detail.watchMode"].tap()
+        openDevice("mac-mini", waitFor: "detail.watchMode", in: app).tap()
         XCTAssertFalse(app.buttons["tab.我的设备"].exists)
         app.buttons["session.controlCenter"].tap()
         XCTAssertTrue(app.buttons["完成"].waitForExistence(timeout: 5))
         capture("watch-controls", app: app)
         XCTAssertFalse(app.buttons["文件传输"].exists)
-        XCTAssertFalse(app.switches["在桌面上显示鼠标工具"].exists)
+        XCTAssertFalse(app.buttons["hub.tool.files"].exists)
+        XCTAssertFalse(app.buttons["hub.route.input"].exists)
+        XCTAssertFalse(app.switches["悬浮鼠标工具条"].exists)
+        XCTAssertFalse(app.buttons["session.keyboard"].exists)
         app.buttons["完成"].tap(); app.buttons["session.exit"].tap()
         XCTAssertTrue(app.buttons["detail.enterDesktop"].waitForExistence(timeout: 5))
     }
@@ -197,28 +260,76 @@ final class RabbitControlIOSUITests: XCTestCase {
     @MainActor func testProfileSettingsAndServerCancel() throws {
         try XCTSkipIf(UIDevice.current.userInterfaceIdiom == .pad, "iPad 设置采用主从同屏内嵌面板")
         let app = launch()
-        app.buttons["tab.我的"].tap(); app.buttons["profile.设置"].tap()
-        XCTAssertTrue(app.switches["settings.showHUD"].waitForExistence(timeout: 5))
+        app.buttons["tab.我的"].tap(); tapRow("profile.设置", in: app)
+        XCTAssertTrue(app.buttons["settings.quality.自动"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["tab.我的设备"].exists)
+        let hud = app.switches["settings.showHUD"]
+        for _ in 0..<3 where !hud.exists { app.swipeUp() }
+        XCTAssertTrue(hud.exists)
         app.navigationBars.buttons.firstMatch.tap()
-        app.buttons["profile.网络代理"].tap()
+        tapRow("profile.网络代理", in: app)
         XCTAssertTrue(app.buttons["proxy.save"].waitForExistence(timeout: 5))
         app.navigationBars.buttons.firstMatch.tap()
-        app.buttons["profile.服务器设置"].tap()
+        tapRow("profile.服务器设置", in: app)
+        XCTAssertTrue(app.buttons["server.add"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["保存"].exists)
-        app.buttons["关闭"].tap()
+        app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(app.buttons["profile.设置"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor func testProfileRoutesOpenFocusedPages() throws {
+        try XCTSkipIf(UIDevice.current.userInterfaceIdiom == .pad, "iPad 设置采用主从同屏内嵌面板")
+        let app = launch()
+        app.buttons["tab.我的"].tap()
+        let pages: [(String, XCUIElement)] = [
+            ("profile.操控方式", app.buttons["settings.touchMode.trackpad"]),
+            ("profile.会话与连接", app.switches["settings.audioDefault"]),
+            ("profile.应用锁", app.navigationBars["本地应用锁"]),
+            ("profile.本机设备", app.textFields["settings.localDeviceName"]),
+            ("profile.诊断日志", app.switches["debugLog.toggle"]),
+            ("profile.关于", app.navigationBars["关于 RabbitControl"]),
+        ]
+        for (row, marker) in pages {
+            tapRow(row, in: app)
+            XCTAssertTrue(marker.waitForExistence(timeout: 5), row)
+            XCTAssertFalse(app.buttons["tab.我的"].exists, row)
+            app.navigationBars.buttons.firstMatch.tap()
+            XCTAssertTrue(app.buttons["tab.我的"].waitForExistence(timeout: 5), row)
+        }
+        app.swipeDown(); app.swipeDown()
+        app.buttons["profile.hero.devices"].tap()
+        XCTAssertTrue(app.buttons["devices.allDevices"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor func testAssistHistoryPageFillsTarget() throws {
+        try XCTSkipIf(UIDevice.current.userInterfaceIdiom == .pad, "iPad 协助页验证由专属分栏测试覆盖")
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiTestingMockAuth", "-assist.recent", "(192.168.1.10:9901)", "-assist.favorites", "()"]
+        app.launch()
+        app.buttons["tab.远程协助"].tap()
+        let all = app.buttons["assist.history.all"]
+        for _ in 0..<3 where !(all.exists && all.isHittable) { app.swipeUp() }
+        all.tap()
+        let row = app.buttons["history.row.192.168.1.10:9901"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        let field = app.textFields["assist.partnerID"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertEqual(field.value as? String, "192.168.1.10:9901")
+        XCTAssertTrue(app.buttons["assist.connect"].isEnabled)
     }
 
     @MainActor func testLandscapeRegistrationFitsAboveNavigationAfterClosingSettings() {
         let app = XCUIApplication()
         // Override the persisted account only in this launch's argument domain.
-        app.launchArguments = ["-auth.session", "signed-out", "-AppleInterfaceStyle", "Dark"]
+        app.launchArguments = firstRunArguments + ["-AppleInterfaceStyle", "Dark"]
         XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = .portrait }
         app.launch()
-        app.buttons["login.switchMode"].tap()
-        app.buttons["服务器设置"].tap()
+        _ = continueWithLocalServer(app)
+        app.buttons["login.tab.register"].tap()
+        chooseServerMenuItem("管理服务器", in: app)
         app.buttons["关闭"].tap()
         let submit = app.buttons["login.submit"]
         XCTAssertTrue(submit.waitForExistence(timeout: 5))
@@ -230,8 +341,7 @@ final class RabbitControlIOSUITests: XCTestCase {
     @MainActor func testMoreToolsMenuUsesDesignedModalAndPowerConfirm() throws {
         try XCTSkipIf(UIDevice.current.userInterfaceIdiom == .pad, "iPad 详情台直接平铺工具与电源磁贴")
         let app = launch()
-        app.buttons["device.mac-mini"].tap()
-        app.buttons["detail.more"].tap()
+        openDevice("mac-mini", waitFor: "detail.more", in: app).tap()
 
         XCTAssertTrue(app.staticTexts["更多工具"].waitForExistence(timeout: 5))
         for id in ["moreTools.files", "moreTools.watch", "moreTools.terminal", "moreTools.portMapping", "moreTools.reboot", "moreTools.shutdown"] {
@@ -257,8 +367,7 @@ final class RabbitControlIOSUITests: XCTestCase {
 
     @MainActor func testSessionPillQuickModeCollapseAndGuideReplay() {
         let app = launch()
-        app.buttons["device.mac-mini"].tap()
-        app.buttons["detail.enterDesktop"].tap()
+        openDevice("mac-mini", waitFor: "detail.enterDesktop", in: app).tap()
 
         let quickMode = app.buttons["session.quickTouchMode"]
         XCTAssertTrue(quickMode.waitForExistence(timeout: 5))
@@ -277,7 +386,7 @@ final class RabbitControlIOSUITests: XCTestCase {
         app.buttons["session.controlCenter"].tap()
         XCTAssertTrue(app.buttons["完成"].waitForExistence(timeout: 5))
         let replay = app.buttons["hub.replayGuide"]
-        for _ in 0..<2 where !replay.isHittable {
+        for _ in 0..<5 where !(replay.exists && replay.isHittable) {
             app.collectionViews.firstMatch.swipeUp()
         }
         XCTAssertTrue(replay.waitForExistence(timeout: 3))
@@ -288,6 +397,166 @@ final class RabbitControlIOSUITests: XCTestCase {
         skip.tap()
 
         app.buttons["session.exit"].tap()
+        XCTAssertTrue(app.buttons["detail.enterDesktop"].waitForExistence(timeout: 5))
+    }
+
+    // MARK: - 会话工具条、键盘扩展条与控制中心
+
+    /// 以全屏布局进入 mock 会话：固定直点触控与隐藏的扩展条，避免上一用例持久化的偏好影响布局。
+    @MainActor private func launchSession(extraArguments: [String] = []) -> XCUIApplication {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-uiTestingMockAuth", "-rc.hasSeenGestureGuide", "YES", "-rc.toolbarAutoFade", "NO",
+            "-rc.touchMode", "directTouch", "-rc.portraitLayout", "fullscreen",
+            "-rc.keyboardBarVisible", "NO", "-rc.keyboardPage", "basic", "-rc.mousePaletteVisible", "NO",
+            "-rc.toolbarHideWhenCollapsed", "NO",
+        ] + extraArguments
+        app.launch()
+        openDevice("mac-mini", waitFor: "detail.enterDesktop", in: app).tap()
+        XCTAssertTrue(app.buttons["session.controlCenter"].waitForExistence(timeout: 8))
+        return app
+    }
+
+    /// 长按工具条按钮弹出原生菜单后点选菜单项（菜单出现动画结束前点击会被系统忽略）。
+    @MainActor private func choose(_ item: String, fromMenuOf identifier: String, in app: XCUIApplication) {
+        app.buttons[identifier].press(forDuration: 1.0)
+        let entry = app.buttons[item]
+        XCTAssertTrue(entry.waitForExistence(timeout: 3), item)
+        sleep(2)
+        entry.tap()
+    }
+
+    @MainActor func testToolbarKeyboardBarPagesAndClose() {
+        let app = launchSession()
+        app.buttons["session.keyboard"].tap()
+        let typing = app.buttons["sessionbar.typing"]
+        XCTAssertTrue(typing.waitForExistence(timeout: 3))
+        typing.tap()
+        XCTAssertTrue(app.buttons["sessionbar.key.Esc"].exists)
+        let page = app.buttons["sessionbar.page"]
+        page.tap()
+        XCTAssertTrue(app.buttons["sessionbar.key.←"].waitForExistence(timeout: 2))
+        page.tap()
+        XCTAssertTrue(app.buttons["sessionbar.key.F5"].waitForExistence(timeout: 2))
+        page.tap()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sessionbar.combo.'")).firstMatch.waitForExistence(timeout: 2))
+        capture("session-keyboard-shortcuts", app: app)
+        app.buttons["sessionbar.close"].tap()
+        let gone = NSPredicate(format: "exists == false")
+        expectation(for: gone, evaluatedWith: typing)
+        waitForExpectations(timeout: 3)
+        app.buttons["session.exit"].tap()
+        XCTAssertTrue(app.buttons["detail.enterDesktop"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor func testToolbarMenusOpenMousePaletteAndQualityPage() {
+        let app = launchSession()
+        choose("悬浮鼠标条", fromMenuOf: "session.quickTouchMode", in: app)
+        let left = app.buttons["mouse.left"]
+        XCTAssertTrue(left.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["mouse.drag"].exists)
+        XCTAssertTrue(app.buttons["mouse.scrollUp"].exists)
+        capture("session-mouse-palette", app: app)
+        app.buttons["mouse.close"].tap()
+        let gone = NSPredicate(format: "exists == false")
+        expectation(for: gone, evaluatedWith: left)
+        waitForExpectations(timeout: 3)
+
+        app.buttons["session.qualityMenu"].tap()
+        let settings = app.buttons["画质与显示器设置…"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 3))
+        sleep(1)
+        settings.tap()
+        XCTAssertTrue(app.buttons["hub.quality.自动"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["画质与分辨率"].exists)
+        app.buttons["完成"].tap()
+        app.buttons["session.exit"].tap()
+        XCTAssertTrue(app.buttons["detail.enterDesktop"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor func testControlCenterQuickTogglesAndCategoryPages() {
+        let app = launchSession()
+        app.buttons["session.controlCenter"].tap()
+        let keyboardToggle = app.buttons["hub.toggle.keyboard"]
+        XCTAssertTrue(keyboardToggle.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["hub.tool.files"].exists)
+        keyboardToggle.tap()
+        XCTAssertEqual(keyboardToggle.value as? String, "已显示")
+        keyboardToggle.tap()
+        XCTAssertEqual(keyboardToggle.value as? String, "已隐藏")
+
+        let back = app.buttons.matching(NSPredicate(format: "identifier == 'BackButton' AND label == '控制中心'")).firstMatch
+        let pages: [(route: String, marker: String)] = [
+            ("hub.route.input", "input.touchMode.trackpad"),
+            ("hub.route.security", "hub.watchOnlyToggle"),
+            ("hub.route.layout", "layout.toolbarDock"),
+        ]
+        for page in pages {
+            let row = app.buttons[page.route]
+            for _ in 0..<4 where !(row.exists && row.isHittable) {
+                app.collectionViews.firstMatch.swipeUp()
+            }
+            XCTAssertTrue(row.waitForExistence(timeout: 3), page.route)
+            row.tap()
+            let marker = app.descendants(matching: .any)[page.marker]
+            XCTAssertTrue(marker.waitForExistence(timeout: 3), page.marker)
+            back.tap()
+            XCTAssertTrue(row.waitForExistence(timeout: 3))
+        }
+        capture("control-center-categories", app: app)
+        app.buttons["完成"].tap()
+        app.buttons["session.exit"].tap()
+        XCTAssertTrue(app.buttons["detail.enterDesktop"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor func testFadedToolbarStillRespondsToTaps() {
+        // 闲置淡出后的工具条叠在画面触控层之上，轻点必须由工具条按钮处理，不能穿透成远端点击
+        let app = launchSession(extraArguments: ["-rc.toolbarAutoFade", "YES"])
+        sleep(6)
+        app.buttons["session.collapseControls"].tap()
+        let expand = app.buttons["session.expandControls"]
+        XCTAssertTrue(expand.waitForExistence(timeout: 3))
+        sleep(6)
+        expand.tap()
+        let controls = app.buttons["session.controlCenter"]
+        XCTAssertTrue(controls.waitForExistence(timeout: 3))
+        sleep(6)
+        controls.tap()
+        // iPhone 竖屏为底部面板（「完成」关闭），iPad 为并排检查器（inspector.close 关闭）
+        let done = app.buttons["完成"]
+        let inspectorClose = app.buttons["inspector.close"]
+        let opened = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            done.exists || inspectorClose.exists
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [opened], timeout: 5), .completed)
+        if done.exists { done.tap() } else { inspectorClose.tap() }
+        app.buttons["session.exit"].tap()
+        XCTAssertTrue(app.buttons["detail.enterDesktop"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor func testFourFingerTapRestoresFullyHiddenToolbar() {
+        // 仅覆盖本次启动的参数域：收起后完全隐藏工具条
+        let app = launchSession(extraArguments: ["-rc.toolbarHideWhenCollapsed", "YES"])
+        let exit = app.buttons["session.exit"]
+        XCTAssertTrue(exit.waitForExistence(timeout: 5))
+        app.buttons["session.collapseControls"].tap()
+        let hint = app.staticTexts["工具条已隐藏，四指轻点画面可重新显示"]
+        XCTAssertTrue(hint.waitForExistence(timeout: 3))
+        XCTAssertFalse(exit.exists)
+        XCTAssertFalse(app.buttons["session.expandControls"].exists)
+        capture("session-toolbar-hidden", app: app)
+        XCTAssertTrue(hint.waitForNonExistence(timeout: 8))
+
+        // 四指轻点画面：工具条重新出现；再次四指轻点收起
+        app.windows.firstMatch.tap(withNumberOfTaps: 1, numberOfTouches: 4)
+        XCTAssertTrue(exit.waitForExistence(timeout: 3))
+        app.windows.firstMatch.tap(withNumberOfTaps: 1, numberOfTouches: 4)
+        XCTAssertTrue(exit.waitForNonExistence(timeout: 3))
+        app.windows.firstMatch.tap(withNumberOfTaps: 1, numberOfTouches: 4)
+        XCTAssertTrue(exit.waitForExistence(timeout: 3))
+
+        exit.tap()
         XCTAssertTrue(app.buttons["detail.enterDesktop"].waitForExistence(timeout: 5))
     }
 
@@ -325,7 +594,7 @@ final class RabbitControlIOSUITests: XCTestCase {
 
         // 3. 我的主从设置中心：右侧同屏切换配置面板
         app.buttons["tab.我的"].tap()
-        XCTAssertTrue(app.buttons["settings.qualityPreset"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["settings.quality.自动"].waitForExistence(timeout: 5))
         capture("ipad-03-profile-settings-landscape-light", app: app)
         app.buttons["profile.服务器设置"].tap()
         XCTAssertTrue(app.buttons["server.add"].waitForExistence(timeout: 3))
@@ -359,9 +628,11 @@ final class RabbitControlIOSUITests: XCTestCase {
 
         // 1. 深色模式双栏登录工作台
         let loginApp = XCUIApplication()
-        loginApp.launchArguments = ["-auth.session", "signed-out", "-AppleInterfaceStyle", "Dark"]
+        loginApp.launchArguments = firstRunArguments + ["-AppleInterfaceStyle", "Dark"]
         loginApp.launch()
-        XCTAssertTrue(loginApp.buttons["login.submit"].waitForExistence(timeout: 5))
+        XCTAssertTrue(loginApp.textFields["login.server.address"].waitForExistence(timeout: 5))
+        capture("ipad-06a-login-server-setup-landscape-dark", app: loginApp)
+        _ = continueWithLocalServer(loginApp)
         capture("ipad-06-login-landscape-dark", app: loginApp)
         loginApp.terminate()
 

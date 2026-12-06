@@ -268,6 +268,86 @@ struct BaselineParityTests {
         #expect(restoredText.contains("DONE"))
     }
 
+    @Test("终端 CSI 超大参数被钳制，光标移动不会整数溢出崩溃")
+    func terminalEmulatorClampsHugeCSIParameters() {
+        #expect(TerminalScreenBuffer.clampedCSIParameter("9223372036854775807") == TerminalScreenBuffer.maxCSIParameter)
+        #expect(TerminalScreenBuffer.clampedCSIParameter("99999999999999999999999") == TerminalScreenBuffer.maxCSIParameter)
+        #expect(TerminalScreenBuffer.clampedCSIParameter("-5") == 0)
+        #expect(TerminalScreenBuffer.clampedCSIParameter("") == 0)
+        #expect(TerminalScreenBuffer.clampedCSIParameter("38") == 38)
+
+        var screen = TerminalScreenBuffer(cols: 40, rows: 10)
+        // 光标离开原点后再发送溢出级参数，旧实现在 B / C / E 上会因 Int 溢出直接 trap。
+        screen.feed("ab\ncd")
+        for final in ["A", "B", "C", "D", "E", "F", "G", "H"] {
+            screen.feed("\u{1B}[9223372036854775807\(final)")
+            screen.feed("\u{1B}[99999999999999999999999;99999999999999999999999\(final)")
+        }
+        screen.feed("\u{1B}[9223372036854775807;9223372036854775807H")
+        screen.feed("Z")
+        let rendered = String(screen.renderAttributedString().characters)
+        #expect(rendered.contains("ab"))
+        #expect(rendered.hasSuffix("Z"))
+    }
+
+    @Test("中英文混输按原始顺序拆分为按键与剪贴板粘贴片段")
+    @MainActor
+    func typedTextSegmentationKeepsOrder() {
+        let segments = SessionService.segmentTypedText("ab你好c\n世界")
+        #expect(segments == [
+            .keys([.init(key: 0x1e, shift: false), .init(key: 0x30, shift: false)]),
+            .paste("你好"),
+            .keys([.init(key: 0x2e, shift: false)]),
+            .enter,
+            .paste("世界"),
+        ])
+        #expect(SessionService.segmentTypedText("") == [])
+        #expect(SessionService.segmentTypedText("A") == [.keys([.init(key: 0x1e, shift: true)])])
+    }
+
+    @Test("旧版写入 Documents 的调试日志与内核缓存迁移到私有目录，不触碰用户文件")
+    func legacyDocumentsArtifactsMigrate() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("rc-migrate-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let documents = root.appendingPathComponent("Documents", isDirectory: true)
+        let configDir = root.appendingPathComponent("rc-core", isDirectory: true)
+        let legacyLogs = documents.appendingPathComponent("logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyLogs, withIntermediateDirectories: true)
+        try Data("host".utf8).write(to: legacyLogs.appendingPathComponent(DebugLogStore.hostLogFileName))
+        try Data("client".utf8).write(to: legacyLogs.appendingPathComponent(DebugLogStore.clientLogFileName))
+        try Data("{}".utf8).write(to: documents.appendingPathComponent("hardware-caps-cache.json"))
+        try Data("mine".utf8).write(to: documents.appendingPathComponent("report.pdf"))
+
+        DebugLogStore.prepareCoreConfigDirectory(configDir)
+        DebugLogStore.migrateLegacyDocumentsArtifacts(from: documents, to: configDir)
+
+        let fm = FileManager.default
+        #expect(!fm.fileExists(atPath: legacyLogs.path))
+        #expect(!fm.fileExists(atPath: documents.appendingPathComponent("hardware-caps-cache.json").path))
+        #expect(fm.fileExists(atPath: documents.appendingPathComponent("report.pdf").path))
+        #expect(fm.fileExists(atPath: configDir.appendingPathComponent("hardware-caps-cache.json").path))
+        let migrated = DebugLogStore.existingLogFileURLs(in: configDir.appendingPathComponent("logs", isDirectory: true))
+        #expect(migrated.map(\.lastPathComponent) == [DebugLogStore.clientLogFileName, DebugLogStore.hostLogFileName])
+    }
+
+    @Test("设备类型按系统字段识别 Linux / Windows，电源命令按系统区分")
+    @MainActor
+    func deviceKindAndPowerCommands() {
+        #expect(Device.Kind(osString: "macos") == .mac)
+        #expect(Device.Kind(osString: "macOS 15.1") == .mac)
+        #expect(Device.Kind(osString: "Windows 11") == .windows)
+        #expect(Device.Kind(osString: "linux") == .linux)
+        #expect(Device.Kind(osString: "Ubuntu 24.04") == .linux)
+        #expect(Device.Kind(osString: "ios") == .phone)
+        #expect(Device.Kind(osString: "ipados") == .tablet)
+        #expect(Device.Kind.linux.usesPCShortcuts)
+        #expect(!Device.Kind.mac.usesPCShortcuts)
+        #expect(DevicePowerAction.reboot.command(for: .windows) == "shutdown /r /t 0")
+        #expect(DevicePowerAction.shutdown.command(for: .windows) == "shutdown /s /t 0")
+        #expect(DevicePowerAction.reboot.command(for: .linux) == "sudo shutdown -r now")
+        #expect(DevicePowerAction.shutdown.command(for: .mac) == "sudo shutdown -h now")
+    }
+
     @Test("终端系统锁屏状态解析与设备系统密码钥匙串存取清理")
     @MainActor
     func terminalLockStateAndKeychainStore() {
@@ -291,12 +371,25 @@ struct BaselineParityTests {
         #expect(unlockRes.error == "系统密码不正确")
         #expect(unlockRes.retryAfterSecs == 3)
 
-        let devID = "testdev-\(UUID().uuidString)"
+        let devID = String(Int.random(in: 100_000_000...999_999_999))
+        let fingerprint = "AB:CD:\(UUID().uuidString)"
         defer { TerminalUnlockKeychainStore.clearPassword(for: devID) }
-        #expect(TerminalUnlockKeychainStore.loadPassword(for: devID) == nil)
-        TerminalUnlockKeychainStore.savePassword("MacSysPass!1", for: devID)
-        #expect(TerminalUnlockKeychainStore.loadPassword(for: devID) == "MacSysPass!1")
+        #expect(TerminalUnlockKeychainStore.loadPassword(for: devID, peerFingerprint: fingerprint) == nil)
+
+        // IP:端口直连目标与缺少证书指纹 / 未双向认证的会话不允许保存
+        #expect(!TerminalUnlockKeychainStore.savePassword("MacSysPass!1", for: "192.168.1.10:9901", peerFingerprint: fingerprint))
+        #expect(!TerminalUnlockKeychainStore.savePassword("MacSysPass!1", for: devID, peerFingerprint: nil))
+        #expect(!TerminalUnlockKeychainStore.canRemember(deviceID: devID, peerFingerprint: fingerprint, mutuallyAuthenticated: false))
+        #expect(!TerminalUnlockKeychainStore.canRemember(deviceID: "192.168.1.10:9901", peerFingerprint: fingerprint, mutuallyAuthenticated: true))
+        #expect(TerminalUnlockKeychainStore.canRemember(deviceID: devID, peerFingerprint: fingerprint, mutuallyAuthenticated: true))
+
+        #expect(TerminalUnlockKeychainStore.savePassword("MacSysPass!1", for: devID, peerFingerprint: fingerprint))
+        #expect(TerminalUnlockKeychainStore.hasPassword(for: devID))
+        #expect(TerminalUnlockKeychainStore.loadPassword(for: devID, peerFingerprint: fingerprint.lowercased()) == "MacSysPass!1")
+        // 证书指纹不一致（疑似冒充主机）时绝不返回已存密码
+        #expect(TerminalUnlockKeychainStore.loadPassword(for: devID, peerFingerprint: "ff:ee:dd") == nil)
         TerminalUnlockKeychainStore.clearPassword(for: devID)
-        #expect(TerminalUnlockKeychainStore.loadPassword(for: devID) == nil)
+        #expect(TerminalUnlockKeychainStore.loadPassword(for: devID, peerFingerprint: fingerprint) == nil)
+        #expect(!TerminalUnlockKeychainStore.hasPassword(for: devID))
     }
 }

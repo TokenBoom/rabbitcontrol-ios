@@ -15,7 +15,7 @@ struct AllDevicesView: View {
         let devices = devices()
         let matches = devices.filter { $0.matches(search: search) }
         List {
-            group("电脑", matches.filter { $0.kind == .mac || $0.kind == .windows })
+            group("电脑", matches.filter { $0.kind == .mac || $0.kind == .windows || $0.kind == .linux })
             group("手机 / 平板", matches.filter { $0.kind == .phone || $0.kind == .tablet })
         }
         .disabled(saving)

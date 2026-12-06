@@ -47,7 +47,7 @@ final class LANDiscoveryService {
 
     private func start() {
         guard hasLAN, isForeground, browser == nil,
-              CoreClient.startLANDiscovery(instanceID: instanceID, deviceName: UIDevice.current.name) else { return }
+              CoreClient.startLANDiscovery(instanceID: instanceID, deviceName: LocalDeviceName.current) else { return }
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: "local."), using: .udp)
         self.browser = browser
         // 浏览、解析、清表都在同一队列，旧浏览实例已排队的回调不能写入新子网。

@@ -1,7 +1,10 @@
 import Darwin
 import Foundation
 
-/// 管理 Rust 控制端日志的运行期开关和 Documents/logs 下的日志文件。
+/// 管理 Rust 控制端日志的运行期开关和内核私有目录 `logs/` 下的日志文件。
+///
+/// 内核配置根目录（`RC_CONFIG_DIR`）放在 Application Support 而非对「文件」App 可见的 Documents，
+/// 避免缓存与日志出现在用户文件列表中被误删；日志通过调试日志页分享导出。
 @Observable
 final class DebugLogStore {
     static let shared = DebugLogStore()
@@ -9,6 +12,12 @@ final class DebugLogStore {
     /// 与 core `debug_log::CLIENT_DEBUG_LOG_FILE` 一致。
     nonisolated static let clientLogFileName = "debug-client.log"
     nonisolated static let rotatedClientLogFileName = "debug-client.log.1"
+    /// 与 core `debug_log::HOST_DEBUG_LOG_FILE` 一致（开关事件等少量记录写入该文件）。
+    nonisolated static let hostLogFileName = "debug-host.log"
+    nonisolated static let rotatedHostLogFileName = "debug-host.log.1"
+    nonisolated static let allLogFileNames = [clientLogFileName, rotatedClientLogFileName, hostLogFileName, rotatedHostLogFileName]
+    /// 旧版本写入 Documents 的内核缓存文件。
+    nonisolated static let legacyCoreCacheFileNames = ["hardware-caps-cache.json"]
     /// 与 core `debug_log::MAX_DEBUG_LOG_BYTES`（16 MiB）一致。
     nonisolated static let maxLogFileBytes: UInt64 = 16 * 1024 * 1024
 
@@ -24,8 +33,10 @@ final class DebugLogStore {
 
     /// 在 `@main` `RabbitControlIOSApp.init()` 最顶层（早于任何 FFI 或后台线程）调用一次。
     func bootstrapProcessEnvironment() {
-        let docsPath = URL.documentsDirectory.path
-        _ = Darwin.setenv("RC_CONFIG_DIR", docsPath, 1)
+        let configDir = Self.coreConfigDirectoryURL
+        Self.prepareCoreConfigDirectory(configDir)
+        Self.migrateLegacyDocumentsArtifacts(from: URL.documentsDirectory, to: configDir)
+        _ = Darwin.setenv("RC_CONFIG_DIR", configDir.path, 1)
 
         let envAlreadyOn: Bool = {
             guard let raw = ProcessInfo.processInfo.environment["RC_DEBUG_LOG"]?
@@ -111,8 +122,52 @@ final class DebugLogStore {
 
     // MARK: - 路径、读取、导出与清理
 
+    /// 内核配置根目录（`RC_CONFIG_DIR`）：缓存、调试日志等内部文件，不进入「文件」App 与 iCloud 备份。
+    nonisolated static var coreConfigDirectoryURL: URL {
+        URL.applicationSupportDirectory.appendingPathComponent("rc-core", isDirectory: true)
+    }
+
     nonisolated static var defaultLogsDirectoryURL: URL {
-        URL.documentsDirectory.appendingPathComponent("logs", isDirectory: true)
+        coreConfigDirectoryURL.appendingPathComponent("logs", isDirectory: true)
+    }
+
+    nonisolated static func prepareCoreConfigDirectory(_ dir: URL) {
+        var url = dir
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+    }
+
+    /// 把旧版本写进 Documents 的调试日志与内核缓存迁移到私有目录（仅处理已知文件名，不触碰用户文件）。
+    nonisolated static func migrateLegacyDocumentsArtifacts(from documents: URL, to configDir: URL) {
+        let fm = FileManager.default
+        let legacyLogs = documents.appendingPathComponent("logs", isDirectory: true)
+        let newLogs = configDir.appendingPathComponent("logs", isDirectory: true)
+        for name in allLogFileNames {
+            let source = legacyLogs.appendingPathComponent(name, isDirectory: false)
+            guard fm.fileExists(atPath: source.path) else { continue }
+            ensureLogsDirectoryExists(at: newLogs)
+            let destination = newLogs.appendingPathComponent(name, isDirectory: false)
+            if fm.fileExists(atPath: destination.path) {
+                try? fm.removeItem(at: source)
+            } else {
+                try? fm.moveItem(at: source, to: destination)
+            }
+        }
+        if let remaining = try? fm.contentsOfDirectory(atPath: legacyLogs.path), remaining.isEmpty {
+            try? fm.removeItem(at: legacyLogs)
+        }
+        for name in legacyCoreCacheFileNames {
+            let source = documents.appendingPathComponent(name, isDirectory: false)
+            guard fm.fileExists(atPath: source.path) else { continue }
+            let destination = configDir.appendingPathComponent(name, isDirectory: false)
+            if fm.fileExists(atPath: destination.path) {
+                try? fm.removeItem(at: source)
+            } else {
+                try? fm.moveItem(at: source, to: destination)
+            }
+        }
     }
 
     nonisolated static var defaultClientLogURL: URL {
@@ -123,14 +178,12 @@ final class DebugLogStore {
         defaultLogsDirectoryURL.appendingPathComponent(rotatedClientLogFileName, isDirectory: false)
     }
 
-    /// 返回当前实际存在的调试日志文件列表（按主文件在前、轮转备份在后排列）。
+    /// 返回当前实际存在的调试日志文件列表（控制端主文件在前，其次轮转备份与内核 host 日志）。
     nonisolated static func existingLogFileURLs(in logsDir: URL = defaultLogsDirectoryURL) -> [URL] {
         let fm = FileManager.default
-        let candidates = [
-            logsDir.appendingPathComponent(clientLogFileName, isDirectory: false),
-            logsDir.appendingPathComponent(rotatedClientLogFileName, isDirectory: false),
-        ]
-        return candidates.filter { fm.fileExists(atPath: $0.path) }
+        return allLogFileNames
+            .map { logsDir.appendingPathComponent($0, isDirectory: false) }
+            .filter { fm.fileExists(atPath: $0.path) }
     }
 
     /// 汇总当前调试日志文件总字节数。
@@ -176,11 +229,11 @@ final class DebugLogStore {
         return text
     }
 
-    /// 清空主调试日志与轮转备份文件。
+    /// 清空全部调试日志（控制端、内核 host 日志及各自的轮转备份）。
     nonisolated static func clearLogs(in logsDir: URL = defaultLogsDirectoryURL) {
         writerQueue.sync {
             let fm = FileManager.default
-            for name in [clientLogFileName, rotatedClientLogFileName] {
+            for name in allLogFileNames {
                 let target = logsDir.appendingPathComponent(name, isDirectory: false)
                 try? fm.removeItem(at: target)
             }

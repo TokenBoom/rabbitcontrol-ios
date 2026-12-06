@@ -26,7 +26,8 @@ nonisolated enum RCUiErrorCodec {
 
     /// 判断结构化错误是否属于严禁静默自动重连的终态错误（鉴权、证书、代理冲突、账号停用、被接管或目标正在被控）。
     static func isNonAutoReconnectError(_ error: RCUiError) -> Bool {
-        error.code.hasPrefix("auth.")
+        !error.retryable
+            || error.code.hasPrefix("auth.")
             || error.code.hasPrefix("pki.")
             || error.code == RCErrorCodes.proxyConfigConflict
             || error.code == RCErrorCodes.accountDisabled

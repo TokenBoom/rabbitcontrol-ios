@@ -17,9 +17,20 @@ final class ToolService {
         var cols: UInt16 = 80
         var rows: UInt16 = 24
         var attached: Bool = true
-        var output = ""
         var screen = TerminalScreenBuffer(cols: 80, rows: 24)
         var exited = false
+        /// 屏幕内容版本号：每次喂入输出或调整尺寸递增，驱动渲染缓存与自动滚动。
+        var outputRevision = 0
+        /// 最近一次渲染结果及其对应版本（仅为当前标签渲染，避免在视图 body 中重建富文本）。
+        var rendered = AttributedString()
+        var renderedRevision = -1
+
+        var hasOutput: Bool { outputRevision > 0 }
+        var displayText: AttributedString {
+            renderedRevision == outputRevision
+                ? rendered
+                : screen.renderAttributedString(maxLines: ToolService.renderedLineLimit)
+        }
 
         var displayTitle: String {
             let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -44,13 +55,28 @@ final class ToolService {
     private var pendingAutoOpenIfEmpty = false
     private var sessionListFallbackTask: Task<Void, Never>?
 
+    /// 终端视图渲染保留的最大行数（回滚历史 + 当前屏幕）。
+    nonisolated static let renderedLineLimit = 400
+
     var termID: UInt32? { activeTermID }
     var activeTerminal: TerminalTab? { terminals.first { $0.id == activeTermID } }
-    var terminalOutput: String { activeTerminal?.output ?? "" }
+    /// 当前终端的纯文本快照（按需生成，仅供测试与诊断使用）。
+    var terminalOutput: String { activeTerminal?.screen.plainText() ?? "" }
+    var terminalOutputRevision: Int { activeTerminal?.outputRevision ?? 0 }
     var terminalExited: Bool { activeTerminal?.exited ?? false }
+
+    /// 仅为当前选中的终端按需重渲染，每轮轮询最多一次。
+    private func renderActiveTerminalIfNeeded() {
+        guard let id = activeTermID,
+              let idx = terminals.firstIndex(where: { $0.id == id }),
+              terminals[idx].renderedRevision != terminals[idx].outputRevision else { return }
+        terminals[idx].rendered = terminals[idx].screen.renderAttributedString(maxLines: Self.renderedLineLimit)
+        terminals[idx].renderedRevision = terminals[idx].outputRevision
+    }
 
     // ── 文件 ──
     private(set) var currentPath = "/"
+    /// 当前远端目录的条目，已按 `RemoteFileEntry.browsingOrder` 排好序。
     private(set) var fileEntries: [RemoteFileEntry] = []
     private(set) var listing = false
     private(set) var fileError: String?
@@ -85,6 +111,12 @@ final class ToolService {
         }
 
         var id: String { name }
+
+        /// 目录浏览顺序：文件夹在前，同类按系统「访达」式自然顺序排列。
+        static func browsingOrder(_ lhs: RemoteFileEntry, _ rhs: RemoteFileEntry) -> Bool {
+            if lhs.isDir != rhs.isDir { return lhs.isDir }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
     }
 
     nonisolated struct TransferItem: Identifiable, Hashable, Sendable {
@@ -361,6 +393,7 @@ final class ToolService {
     func terminalSelect(_ id: UInt32, sessionID: UInt64? = nil) {
         guard let idx = terminals.firstIndex(where: { $0.id == id }) else { return }
         activeTermID = id
+        renderActiveTerminalIfNeeded()
         let sid = sessionID ?? owner
         guard let sid, Self.canControl(sid), !terminals[idx].exited else { return }
         if !terminals[idx].attached {
@@ -387,6 +420,8 @@ final class ToolService {
         terminals[idx].cols = cols
         terminals[idx].rows = rows
         terminals[idx].screen.resize(cols: Int(cols), rows: Int(rows))
+        terminals[idx].outputRevision &+= 1
+        renderActiveTerminalIfNeeded()
         terminalResizeAsync(sessionID: sessionID, termID: id, cols: cols, rows: rows)
     }
 
@@ -569,39 +604,71 @@ final class ToolService {
         }
     }
 
-    @discardableResult func fileMkdir(sessionID: UInt64, parent: String, name: String) -> String? {
+    @discardableResult func fileMkdir(sessionID: UInt64, parent: String, name: String) async -> String? {
         guard SessionService.shared.toolPermissions.allowFileTransfer else {
             let uiErr = CoreClient.resolveUiError(code: RCErrorCodes.toolForbidden)
             RCErrorCenter.shared.present(uiErr)
             return uiErr.message
         }
-        let result = Self.call(sessionID: sessionID, ["op": "file_mkdir", "parent": parent, "name": name])
-        guard result?["ok"] as? Bool != true else { return nil }
-        let uiErr = Self.extractToolUiError(from: result, fallbackCode: RCErrorCodes.toolFileTransferFailed)
+        let outcome = await runFileWorkerCall(
+            sessionID: sessionID,
+            ["op": "file_mkdir", "parent": parent, "name": name]
+        )
+        guard !outcome.ok else { return nil }
+        let uiErr = outcome.uiError ?? CoreClient.resolveUiError(code: RCErrorCodes.toolFileTransferFailed)
         if uiErr.code == RCErrorCodes.toolForbidden { RCErrorCenter.shared.present(uiErr) }
         return uiErr.message.isEmpty ? uiErr.title : uiErr.message
     }
 
-    @discardableResult func fileCancel(sessionID: UInt64, transferID: UInt64) -> String? {
-        let result = Self.call(sessionID: sessionID, ["op": "file_cancel", "id": transferID])
-        if result?["ok"] as? Bool == true {
+    @discardableResult func fileCancel(sessionID: UInt64, transferID: UInt64) async -> String? {
+        let outcome = await runFileWorkerCall(sessionID: sessionID, ["op": "file_cancel", "id": transferID])
+        if outcome.ok {
             cleanupStagedUpload(for: transferID)
             return nil
         }
-        let uiErr = Self.extractToolUiError(from: result, fallbackCode: RCErrorCodes.toolFileTransferFailed)
+        let uiErr = outcome.uiError ?? CoreClient.resolveUiError(code: RCErrorCodes.toolFileTransferFailed)
         return uiErr.message.isEmpty ? uiErr.title : uiErr.message
     }
 
-    @discardableResult func fileClearFinished(sessionID: UInt64) -> String? {
-        let result = Self.call(sessionID: sessionID, ["op": "file_clear_finished"])
-        if result?["ok"] as? Bool == true {
+    @discardableResult func fileClearFinished(sessionID: UInt64) async -> String? {
+        let outcome = await runFileWorkerCall(sessionID: sessionID, ["op": "file_clear_finished"])
+        if outcome.ok {
+            guard owner == sessionID else { return nil }
             let finishedIDs = transfers.filter(\.isTerminal).map(\.id)
             for id in finishedIDs { cleanupStagedUpload(for: id) }
             transfers.removeAll(where: \.isTerminal)
             return nil
         }
-        let uiErr = Self.extractToolUiError(from: result, fallbackCode: RCErrorCodes.toolFileTransferFailed)
+        let uiErr = outcome.uiError ?? CoreClient.resolveUiError(code: RCErrorCodes.toolFileTransferFailed)
         return uiErr.message.isEmpty ? uiErr.title : uiErr.message
+    }
+
+    private nonisolated struct ToolCallOutcome: Sendable {
+        let ok: Bool
+        let uiError: RCUiError?
+    }
+
+    /// 文件工作线程命令在内核侧同步等待（入队最长 2 秒 + 应答最长 10 秒），必须放到后台线程执行，避免卡住主线程。
+    private func runFileWorkerCall(sessionID: UInt64, _ op: [String: Any]) async -> ToolCallOutcome {
+        guard Self.canControl(sessionID) else {
+            return ToolCallOutcome(
+                ok: false,
+                uiError: CoreClient.resolveUiError(code: RCErrorCodes.toolForbidden, detail: "当前会话不允许远程工具操作")
+            )
+        }
+        guard let payload = Self.payload(op) else {
+            return ToolCallOutcome(ok: false, uiError: CoreClient.resolveUiError(code: RCErrorCodes.validationInvalidInput))
+        }
+        return await Task.detached(priority: .userInitiated) {
+            let result = Self.callFFI(sessionID: sessionID, payload)
+            if result?["ok"] as? Bool == true {
+                return ToolCallOutcome(ok: true, uiError: nil)
+            }
+            return ToolCallOutcome(
+                ok: false,
+                uiError: Self.extractToolUiError(from: result, fallbackCode: RCErrorCodes.toolFileTransferFailed)
+            )
+        }.value
     }
 
     /// 移除单条已完成/失败/已取消的传输记录（对齐 §7.1 `file_remove_transfer`）。
@@ -831,7 +898,7 @@ final class ToolService {
         return uiErr.message.isEmpty ? uiErr.title : uiErr.message
     }
 
-    /// 编辑已有端口映射规则（原子删除旧规则后按新参数重建并更新持久化）。
+    /// 编辑已有端口映射规则：先移除旧规则再按新参数重建；重建失败时恢复旧规则，持久化记录仅在成功后更新。
     func portmapUpdate(
         sessionID: UInt64,
         existingRule: PortmapRule,
@@ -841,23 +908,40 @@ final class ToolService {
         remotePort: UInt16,
         persistDeviceID: String?
     ) -> String? {
-        if let err = portmapRemove(
-            sessionID: sessionID,
-            ruleID: existingRule.id,
-            localPort: existingRule.localPort,
-            persistDeviceID: persistDeviceID
-        ) {
+        if let err = portmapRemove(sessionID: sessionID, ruleID: existingRule.id) {
             return err
         }
-        return portmapAdd(
+        if let err = portmapAdd(
             sessionID: sessionID,
             name: name,
             localPort: localPort,
             remoteHost: remoteHost,
             remotePort: remotePort,
-            enabled: existingRule.enabled,
-            persistDeviceID: persistDeviceID
-        )
+            enabled: existingRule.enabled
+        ) {
+            let restoreErr = portmapAdd(
+                sessionID: sessionID,
+                name: existingRule.name,
+                localPort: existingRule.localPort,
+                remoteHost: existingRule.targetAddr,
+                remotePort: existingRule.targetPort,
+                enabled: existingRule.enabled
+            )
+            portmapRefresh(sessionID: sessionID)
+            return restoreErr == nil ? err : "\(err)（原规则恢复失败：\(restoreErr ?? "")，重新连接后会按已保存的规则自动恢复）"
+        }
+        if let persistDeviceID {
+            PortMapStore.shared.removeRule(deviceID: persistDeviceID, localPort: existingRule.localPort)
+            PortMapStore.shared.upsertRule(
+                deviceID: persistDeviceID,
+                name: name,
+                localPort: localPort,
+                targetAddr: remoteHost,
+                targetPort: remotePort,
+                enabled: existingRule.enabled
+            )
+        }
+        return nil
     }
 
     // MARK: - 事件解析与应用
@@ -929,6 +1013,7 @@ final class ToolService {
                 terminals[idx].cols = cols
                 terminals[idx].rows = rows
                 terminals[idx].screen.resize(cols: Int(cols), rows: Int(rows))
+                terminals[idx].outputRevision &+= 1
                 terminals[idx].exited = false
             } else {
                 terminalSerial += 1
@@ -940,7 +1025,6 @@ final class ToolService {
                     cols: cols,
                     rows: rows,
                     attached: remoteAttached,
-                    output: "",
                     screen: TerminalScreenBuffer(cols: Int(cols), rows: Int(rows)),
                     exited: false
                 ))
@@ -968,6 +1052,7 @@ final class ToolService {
             terminals[idx].rows = preferredRows
             terminalAttachAsync(sessionID: sessionID, termID: activeID, cols: preferredCols, rows: preferredRows)
         }
+        renderActiveTerminalIfNeeded()
     }
 
     private func applyPoll(_ resp: [String: Any]) {
@@ -1032,13 +1117,10 @@ final class ToolService {
                         idx = terminals.count - 1
                         if activeTermID == nil { activeTermID = id }
                     }
-                    if let text = ev["textUtf8Lossy"] as? String {
-                        terminals[idx].output += text
+                    if let text = ev["textUtf8Lossy"] as? String, !text.isEmpty {
+                        // 屏幕缓冲自带 800 行回滚上限，不再额外累积整段原始输出字符串。
                         terminals[idx].screen.feed(text)
-                        // 移动端内存保护:每个终端保留尾部 200k 原始字符
-                        if terminals[idx].output.count > 200_000 {
-                            terminals[idx].output = String(terminals[idx].output.suffix(150_000))
-                        }
+                        terminals[idx].outputRevision &+= 1
                     }
                 case "exited":
                     if let id = (ev["termId"] as? NSNumber)?.uint32Value,
@@ -1050,6 +1132,7 @@ final class ToolService {
                     break
                 }
             }
+            renderActiveTerminalIfNeeded()
         }
         if let events = resp["file_events"] as? [[String: Any]] {
             for ev in events {
@@ -1068,7 +1151,8 @@ final class ToolService {
                         fileError = nil
                     }
                     let raw = ev["entries"] as? [[String: Any]] ?? []
-                    fileEntries = raw.compactMap(Self.decodeRemoteFileEntry)
+                    // 入库时排序一次；视图在传输进度刷新期间不再为同一目录反复排序。
+                    fileEntries = raw.compactMap(Self.decodeRemoteFileEntry).sorted(by: RemoteFileEntry.browsingOrder)
                 case "transferUpdated":
                     guard let item = Self.decodeTransferItem(ev) else { continue }
                     if let index = transfers.firstIndex(where: { $0.id == item.id }) {

@@ -200,6 +200,8 @@ struct MetalVideoView: UIViewRepresentable {
     let zoomPan: ZoomPanState
     var previewDeviceID: String?
     var targetFps: Int = 60
+    /// 分屏布局下画面上方没有触控层：四指轻点由本视图识别，用于显示 / 收起会话工具条。
+    var onFourFingerTap: () -> Void = {}
 
     nonisolated static func resolvedPreferredFramesPerSecond(targetFps: Int, screenMaxFps: Int) -> Int {
         let cap = max(60, min(120, screenMaxFps))
@@ -244,15 +246,20 @@ struct MetalVideoView: UIViewRepresentable {
         let reset = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.onReset(_:)))
         reset.numberOfTouchesRequired = 2
         reset.numberOfTapsRequired = 2
+        let toggle = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.onFourFingerTap(_:)))
+        toggle.numberOfTouchesRequired = 4
         view.addGestureRecognizer(pinch)
         view.addGestureRecognizer(pan)
         view.addGestureRecognizer(singlePan)
         view.addGestureRecognizer(reset)
+        view.addGestureRecognizer(toggle)
+        context.coordinator.onFourFingerTap = onFourFingerTap
         return view
     }
 
     func updateUIView(_ uiView: MTKView, context: Context) {
         context.coordinator.renderer.previewDeviceID = previewDeviceID
+        context.coordinator.onFourFingerTap = onFourFingerTap
         let desired = preferredFps(for: uiView)
         if uiView.preferredFramesPerSecond != desired {
             uiView.preferredFramesPerSecond = desired
@@ -268,6 +275,7 @@ struct MetalVideoView: UIViewRepresentable {
         let renderer: MetalVideoRenderer
         let zoomPan: ZoomPanState
         weak var singleFingerPan: UIPanGestureRecognizer?
+        var onFourFingerTap: () -> Void = {}
         private var baseScale: CGFloat = 1
         private var lastPinchCenter: CGPoint = .zero
         private var basePan = CGPoint.zero
@@ -365,6 +373,11 @@ struct MetalVideoView: UIViewRepresentable {
         @objc func onReset(_ g: UITapGestureRecognizer) {
             zoomPan.reset()
             zoomPan.onCursorVisualUpdate?(zoomPan.cursor, false, false)
+        }
+
+        @objc func onFourFingerTap(_ g: UITapGestureRecognizer) {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onFourFingerTap()
         }
     }
 }

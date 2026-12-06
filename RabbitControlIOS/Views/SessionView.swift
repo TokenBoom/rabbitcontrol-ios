@@ -6,36 +6,35 @@ struct SessionView: View {
     var mode: DeviceDetailView.SessionMode
     var directAddr: String?
     var connectionPassword = ""
-    /// 从设备详情快捷入口进入时,连上后直接打开的工具。
+    /// 从设备详情快捷入口进入时，连上后直接打开的工具。
     var initialTool: DeviceDetailView.QuickTool? = nil
     /// 从纯工具无头模式原地热升级进入桌面时复用现有已连接会话，不断链重连。
     var adoptExistingSession = false
-
-    @State private var pendingTool: DeviceDetailView.QuickTool?
-    @State private var hubTool: DeviceDetailView.QuickTool?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var startedAt = Date.now
     @State private var showControlHub = false
+    @State private var controlRequest = SessionControlRequest()
     @State private var hubDetent: PresentationDetent = .fraction(0.64)
-    @State private var showMouseTools = false
     @State private var confirmExit = false
     @State private var openedAttempt: Int?
     @State private var attempt = 0
     @State private var connectionError: String?
     @State private var connectionUiError: RCUiError?
     @State private var retryPassword = ""
-    @State private var showRetryPassword = false
     @State private var session = SessionService.shared
     @State private var prefs = PrefsStore.shared
     @State private var netMonitor = NetworkMonitorService.shared
     @State private var keyboardBarExpanded = InteractionPrefs.shared.keyboardBarVisible
+    @State private var keyboardTyping = false
     @State private var zoomPan = ZoomPanState()
     @State private var inputPrefs = InteractionPrefs.shared
     @State private var showGuide = false
     @State private var openedTool = false
     @State private var controlsCollapsed = false
+    /// 由四指轻点 / ⌃⌥⌘C 收起时不再提示手势（用户已经知道怎么呼出）。
+    @State private var collapsedByGesture = false
     @State private var wasConnected = false
 
     // 自动指数退避重连（对齐基线 §4.3 `AutoReconnectTask` 8 次上限）
@@ -45,8 +44,9 @@ struct SessionView: View {
     @State private var isAutoReconnecting = false
     @State private var autoReconnectReason: String?
     @State private var autoReconnectTask: Task<Void, Never>?
+    @State private var nextRetryAt: Date?
     @State private var viewportSize = CGSize.zero
-    @State private var stageWidth: CGFloat = 0
+    @State private var stageSize = CGSize.zero
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalClass
@@ -54,9 +54,12 @@ struct SessionView: View {
 
     private var watchMode: Bool { mode == .watch || session.effectiveWatchOnly }
 
-    /// 竖屏视口且(选了分屏或智能模式下处于触控板模式)时启用上下分屏；iPad 横屏绝不误触发。
+    /// 已连接或 UI 测试 mock 预览：显示键鼠、画质等交互控件。
+    private var interactive: Bool { session.isConnected || AuthService.uiTestingMock }
+
+    /// 竖屏视口且（选了分屏或智能模式下处于触控板模式）时启用上下分屏；iPad 横屏绝不误触发。
     private var splitLayout: Bool {
-        RCLayout.shouldUseSessionSplitTrackpad(
+        session.isConnected && RCLayout.shouldUseSessionSplitTrackpad(
             portraitLayout: inputPrefs.portraitLayout,
             touchMode: inputPrefs.touchMode,
             watchOnly: watchMode,
@@ -65,8 +68,8 @@ struct SessionView: View {
         )
     }
 
-    private var usesSideInspector: Bool {
-        RCLayout.prefersSessionSideInspector(
+    private var controlPresentation: SessionControlPresentation {
+        RCLayout.sessionControlPresentation(
             horizontalSizeClass: horizontalClass,
             verticalSizeClass: verticalClass,
             viewportSize: viewportSize
@@ -77,10 +80,17 @@ struct SessionView: View {
         min(376, max(324, round(viewportSize.width * 0.33)))
     }
 
+    private var showsInspector: Bool { showControlHub && controlPresentation == .inspector }
+    private var showsDrawer: Bool { showControlHub && controlPresentation == .drawer }
+
     private var controlSheetBinding: Binding<Bool> {
         Binding(
-            get: { showControlHub && !usesSideInspector },
-            set: { showControlHub = $0 }
+            get: { showControlHub && controlPresentation == .sheet },
+            set: { presented in
+                // 旋转切换到抽屉 / 检查器时面板会被系统收起，此时保留打开状态交给新的呈现形态。
+                if !presented && controlPresentation != .sheet { return }
+                showControlHub = presented
+            }
         )
     }
 
@@ -100,78 +110,59 @@ struct SessionView: View {
         }
     }
 
+    private var showsKeyboardBar: Bool {
+        keyboardBarExpanded && interactive && !watchMode
+    }
+
+    private var showsMousePalette: Bool {
+        inputPrefs.mousePaletteVisible && interactive && !watchMode
+    }
+
+    /// 分屏触控板占用的底部高度：鼠标工具条只在上方画面区域内居中与拖动。
+    private var paletteBottomInset: CGFloat {
+        splitLayout ? SessionSplitTrackpadDeck.height : 0
+    }
+
     var body: some View {
         HStack(spacing: 0) {
-            ZStack {
-                RCColor.stageBg.ignoresSafeArea()
-                if session.isConnected {
-                    connectedStage
-                } else if AuthService.uiTestingMock {
-                    mockPreviewStage
-                } else if isAutoReconnecting || isCoreReconnectingOrSwitching {
-                    reconnectingCard
-                } else if let failure {
-                    disconnectedCard(reason: failure)
-                } else {
-                    connectingCard
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onGeometryChange(for: CGFloat.self) { geo in
-                geo.size.width
-            } action: { newWidth in
-                stageWidth = newWidth
-            }
-            .overlay(alignment: .bottom) {
-                if session.isConnected && !watchMode && !splitLayout {
-                    SessionKeyboardBar(
-                        session: session,
-                        expanded: $keyboardBarExpanded,
-                        stageWidth: stageWidth,
-                        deviceKind: device.kind
-                    )
-                    .safeAreaPadding(.bottom, verticalClass == .compact ? 4 : 6)
-                    .onChange(of: keyboardBarExpanded) { InteractionPrefs.shared.keyboardBarVisible = keyboardBarExpanded }
-                }
-            }
-            .overlay(alignment: .top) { sessionTopBar }
+            stage
 
-            if usesSideInspector && showControlHub {
+            if showsInspector {
                 SessionInspectorPanel(
                     session: session,
                     device: device,
                     watchOnly: mode == .watch,
-                    showMouseTools: $showMouseTools,
-                    initialTool: hubTool,
-                    onSwitchConnectionMode: directAddr == nil ? { newMode in
-                        switchConnectionModeAndReconnect(newMode)
-                    } : nil,
-                    onReplayGuide: watchMode ? nil : {
-                        withAnimation(.snappy(duration: 0.2)) { showControlHub = false }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            withAnimation(.easeOut(duration: 0.2)) { showGuide = true }
-                        }
-                    },
-                    onClosePanel: {
-                        withAnimation(.snappy(duration: 0.22)) { showControlHub = false }
-                    },
-                    onExitSession: {
-                        showControlHub = false
-                        cancelAutoReconnect()
-                        session.endUserSession()
-                        dismiss()
-                    }
+                    startedAt: startedAt,
+                    keyboardVisible: keyboardVisibleBinding,
+                    request: controlRequest,
+                    onSwitchConnectionMode: connectionModeHandler,
+                    onReplayGuide: replayGuideHandler,
+                    onClosePanel: closeControlCenter,
+                    onExitSession: endSessionAndDismiss
                 )
                 .frame(width: inspectorWidth)
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.12))
+                        .frame(width: 0.5)
+                        .ignoresSafeArea()
+                }
                 .transition(.move(edge: .trailing))
             }
         }
-        .animation(.snappy(duration: 0.22), value: usesSideInspector && showControlHub)
+        .animation(.snappy(duration: 0.22), value: showsInspector)
+        .overlay {
+            if showsDrawer {
+                controlDrawer
+            }
+        }
+        .animation(.snappy(duration: 0.26), value: showsDrawer)
         .onGeometryChange(for: CGSize.self) { geo in
             geo.size
         } action: { newSize in
             viewportSize = newSize
         }
+        .environment(\.sessionViewportSize, viewportSize)
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
         .overlay {
@@ -205,13 +196,20 @@ struct SessionView: View {
                 if !watchMode, let sid = session.sessionID {
                     ToolService.shared.start(sessionID: sid)
                 }
-                if let tool = pendingTool ?? initialTool, openedTool == false {
+                if let tool = initialTool, openedTool == false {
                     openedTool = true
-                    hubTool = tool == .hub ? nil : tool
-                    hubDetent = hubTool == nil ? .fraction(0.64) : .large
-                    showControlHub = true
+                    openControlCenter(at: SessionControlRoute(quickTool: tool))
                 }
                 TargetHistory.shared.recordConnect(directAddr ?? device.id.replacingOccurrences(of: " ", with: ""))
+            } else {
+                // 连接中 / 断开状态下保证退出入口可见
+                controlsCollapsed = false
+            }
+        }
+        .onChange(of: controlsCollapsed) { _, collapsed in
+            defer { collapsedByGesture = false }
+            if collapsed, !collapsedByGesture, inputPrefs.toolbarHideWhenCollapsed, !UIAccessibility.isVoiceOverRunning {
+                ToastCenter.shared.show("工具条已隐藏，四指轻点画面可重新显示", durationSeconds: 3.2)
             }
         }
         .onChange(of: session.state) { _, newState in
@@ -219,7 +217,7 @@ struct SessionView: View {
         }
         .onChange(of: netMonitor.networkEpoch) {
             if isAutoReconnecting {
-                triggerReconnectNow()
+                expediteAutoReconnect()
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -229,8 +227,8 @@ struct SessionView: View {
                 if session.isConnected {
                     session.requestIDR()
                     session.resumeAudioIfNeeded()
-                } else if wasConnected, failure != nil, !AuthService.uiTestingMock {
-                    triggerReconnectNow()
+                } else if shouldRecoverOnForeground {
+                    expediteAutoReconnect()
                 }
             } else {
                 session.releasePressedInput()
@@ -238,6 +236,10 @@ struct SessionView: View {
             }
         }
         .onChange(of: inputPrefs.orientation) { SessionOrientationLock.apply(inputPrefs.orientation) }
+        .onChange(of: keyboardBarExpanded) { InteractionPrefs.shared.keyboardBarVisible = keyboardBarExpanded }
+        .onChange(of: watchMode) { _, watching in
+            if watching { setKeyboard(visible: false, typing: false) }
+        }
         .task(id: attempt) {
             guard openedAttempt != attempt else { return }
             openedAttempt = attempt
@@ -248,39 +250,311 @@ struct SessionView: View {
             await openSession()
         }
         .confirmationDialog("结束本次远程协助？", isPresented: $confirmExit, titleVisibility: .visible) {
-            Button("结束会话", role: .destructive) {
-                cancelAutoReconnect()
-                session.endUserSession()
-                dismiss()
-            }
+            Button("结束会话", role: .destructive, action: endSessionAndDismiss)
             Button("取消", role: .cancel) {}
+        } message: {
+            Text(prefs.lockRemoteOnDisconnect ? "结束后将自动锁定「\(device.name)」的屏幕。" : "将断开与「\(device.name)」的连接。")
         }
         .sheet(isPresented: controlSheetBinding) {
             SessionControlHub(
                 session: session,
                 device: device,
                 watchOnly: mode == .watch,
-                showMouseTools: $showMouseTools,
-                initialTool: hubTool,
-                onSwitchConnectionMode: directAddr == nil ? { newMode in
-                    switchConnectionModeAndReconnect(newMode)
-                } : nil,
-                onReplayGuide: watchMode ? nil : {
-                    showControlHub = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        withAnimation(.easeOut(duration: 0.2)) { showGuide = true }
-                    }
-                },
-                onExit: {
-                    showControlHub = false
-                    cancelAutoReconnect()
-                    session.endUserSession()
-                    dismiss()
-                }
+                startedAt: startedAt,
+                keyboardVisible: keyboardVisibleBinding,
+                request: controlRequest,
+                onRequestExpand: { hubDetent = .large },
+                onSwitchConnectionMode: connectionModeHandler,
+                onReplayGuide: replayGuideHandler,
+                onClose: closeControlCenter,
+                onExit: endSessionAndDismiss
             )
             .presentationDetents([.fraction(0.64), .large], selection: $hubDetent)
             .presentationDragIndicator(.visible)
+            .environment(\.sessionViewportSize, viewportSize)
         }
+    }
+
+    // MARK: - 舞台与悬浮控件
+
+    private var stage: some View {
+        ZStack {
+            RCColor.stageBg.ignoresSafeArea()
+            if session.isConnected {
+                connectedStage
+            } else if AuthService.uiTestingMock {
+                SessionMockPreviewStage(
+                    deviceName: device.name,
+                    watchMode: watchMode,
+                    touchModeLabel: inputPrefs.touchMode.label
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay {
+                    // 与真实会话共用同一触控层（未连接时不发送任何输入），界面回归可覆盖四指轻点等舞台手势
+                    TouchInputView(
+                        session: session,
+                        zoomPan: zoomPan,
+                        watchOnly: watchMode,
+                        onToggleControls: toggleControls
+                    )
+                    .ignoresSafeArea()
+                }
+            } else if isAutoReconnecting || isCoreReconnectingOrSwitching {
+                reconnectingCard
+            } else if let failure {
+                disconnectedCard(reason: failure)
+            } else {
+                SessionConnectingCard(
+                    deviceName: device.name,
+                    subtitle: "\(targetSubtitle) · \(watchMode ? "仅查看" : "远程控制")",
+                    isDirectAddress: directAddr != nil,
+                    state: session.state,
+                    onCancel: {
+                        cancelAutoReconnect()
+                        dismiss()
+                    }
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGSize.self) { geo in
+            geo.size
+        } action: { newSize in
+            stageSize = newSize
+        }
+        .overlay(alignment: inputPrefs.mousePaletteLeading ? .leading : .trailing) {
+            if showsMousePalette {
+                FloatingMousePalette(session: session, availableHeight: stageSize.height - paletteBottomInset)
+                    .safeAreaPadding(inputPrefs.mousePaletteLeading ? .leading : .trailing, 10)
+                    .padding(.bottom, paletteBottomInset)
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
+        }
+        .animation(.snappy(duration: 0.2), value: showsMousePalette)
+        .animation(.spring(duration: 0.3), value: inputPrefs.mousePaletteLeading)
+        .overlay(alignment: .bottom) {
+            if showsKeyboardBar && !splitLayout {
+                keyboardBar
+                    .safeAreaPadding(.bottom, verticalClass == .compact ? 4 : 6)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.snappy(duration: 0.22), value: showsKeyboardBar)
+        .overlay(alignment: .top) {
+            if !showsDrawer {
+                topChrome
+            }
+        }
+    }
+
+    private var keyboardBar: some View {
+        SessionKeyboardBar(
+            session: session,
+            typing: $keyboardTyping,
+            stageWidth: stageSize.width,
+            deviceKind: device.kind,
+            onClose: { setKeyboard(visible: false, typing: false) }
+        )
+    }
+
+    @ViewBuilder
+    private var connectedStage: some View {
+        if splitLayout {
+            VStack(spacing: 0) {
+                RemoteVideoView(
+                    session: session,
+                    watchOnly: watchMode,
+                    zoomPan: zoomPan,
+                    inputEnabled: false,
+                    previewDeviceID: directAddr == nil ? device.id : nil,
+                    onToggleControls: toggleControls
+                )
+                .layoutPriority(1)
+
+                SessionSplitTrackpadDeck(
+                    session: session,
+                    zoomPan: zoomPan,
+                    watchOnly: watchMode,
+                    onToggleControls: toggleControls
+                )
+
+                if showsKeyboardBar {
+                    keyboardBar
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity)
+                        .background(SessionChrome.deck)
+                }
+            }
+            .ignoresSafeArea(.container, edges: [.top, .horizontal])
+        } else {
+            RemoteVideoView(
+                session: session,
+                watchOnly: watchMode,
+                zoomPan: zoomPan,
+                previewDeviceID: directAddr == nil ? device.id : nil,
+                onToggleControls: toggleControls
+            )
+            .ignoresSafeArea()
+        }
+    }
+
+    private var topChrome: some View {
+        let dock = inputPrefs.toolbarDock
+        let wide = stageSize.width >= 600 && !dynamicTypeSize.isAccessibilitySize
+        return VStack(alignment: dock.horizontalAlignment, spacing: 6) {
+            SessionToolbar(
+                session: session,
+                deviceKind: device.kind,
+                watchMode: watchMode,
+                interactive: interactive,
+                zoomPan: zoomPan,
+                controlCenterActive: showControlHub && controlPresentation != .sheet,
+                keyboardVisible: keyboardBarExpanded,
+                collapsed: $controlsCollapsed,
+                onExit: requestExit,
+                onToggleKeyboard: toggleKeyboard,
+                onShowKeyBarOnly: { setKeyboard(visible: true, typing: false) },
+                onToggleControlCenter: toggleControlCenter,
+                onOpenRoute: { openControlCenter(at: $0) }
+            )
+            if prefs.showHUD && session.isConnected && !controlsCollapsed {
+                SessionHUD(
+                    startedAt: startedAt,
+                    hud: session.hud,
+                    codec: session.activeCodec,
+                    fallbackTransport: session.activeTransport,
+                    inline: wide
+                )
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: dock.alignment)
+        .animation(.spring(duration: 0.3), value: dock)
+        .animation(.snappy(duration: 0.2), value: prefs.showHUD)
+        .safeAreaPadding(.top, verticalClass == .compact ? 6 : 8)
+        .safeAreaPadding(.horizontal, wide ? 14 : 12)
+    }
+
+    /// iPhone 横屏右侧抽屉：底板延伸到屏幕边缘（含刘海与 Home 条区域），内容按安全区内缩。
+    private var controlDrawer: some View {
+        GeometryReader { proxy in
+            let insets = proxy.safeAreaInsets
+            ZStack(alignment: .trailing) {
+                Color.black.opacity(0.32)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: closeControlCenter)
+                    .accessibilityLabel("关闭控制中心")
+                    .accessibilityAddTraits(.isButton)
+                    .transition(.opacity)
+
+                SessionInspectorPanel(
+                    session: session,
+                    device: device,
+                    watchOnly: mode == .watch,
+                    startedAt: startedAt,
+                    keyboardVisible: keyboardVisibleBinding,
+                    request: controlRequest,
+                    onSwitchConnectionMode: connectionModeHandler,
+                    onReplayGuide: replayGuideHandler,
+                    onClosePanel: closeControlCenter,
+                    onExitSession: endSessionAndDismiss
+                )
+                .padding(.top, insets.top)
+                .padding(.bottom, insets.bottom)
+                .padding(.trailing, insets.trailing)
+                .frame(width: RCLayout.sessionDrawerWidth(viewportWidth: proxy.size.width) + insets.trailing)
+                .frame(maxHeight: .infinity)
+                .background(RCColor.bgPage)
+                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: 20, style: .continuous))
+                .shadow(color: .black.opacity(0.35), radius: 24, x: -6)
+                .transition(.move(edge: .trailing))
+            }
+            .frame(width: proxy.size.width + insets.leading + insets.trailing, height: proxy.size.height + insets.top + insets.bottom)
+            .offset(x: -insets.leading, y: -insets.top)
+        }
+    }
+
+    // MARK: - 控制中心、键盘与退出
+
+    private var keyboardVisibleBinding: Binding<Bool> {
+        Binding(
+            get: { keyboardBarExpanded },
+            set: { setKeyboard(visible: $0, typing: false) }
+        )
+    }
+
+    private var connectionModeHandler: ((ConnectionMode) -> Void)? {
+        directAddr == nil ? { switchConnectionModeAndReconnect($0) } : nil
+    }
+
+    private var replayGuideHandler: (() -> Void)? {
+        guard !watchMode else { return nil }
+        return {
+            closeControlCenter()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                withAnimation(.easeOut(duration: 0.2)) { showGuide = true }
+            }
+        }
+    }
+
+    private func requestExit() {
+        if session.isConnected {
+            confirmExit = true
+        } else {
+            cancelAutoReconnect()
+            dismiss()
+        }
+    }
+
+    private func endSessionAndDismiss() {
+        showControlHub = false
+        cancelAutoReconnect()
+        session.endUserSession()
+        dismiss()
+    }
+
+    private func toggleKeyboard() {
+        if keyboardBarExpanded {
+            setKeyboard(visible: false, typing: false)
+        } else {
+            setKeyboard(visible: true, typing: true)
+        }
+    }
+
+    private func setKeyboard(visible: Bool, typing: Bool) {
+        withAnimation(.snappy(duration: 0.22)) { keyboardBarExpanded = visible }
+        keyboardTyping = visible && typing
+    }
+
+    /// 四指轻点画面或外接键盘 ⌃⌥⌘C：显示 / 收起顶部工具条。
+    private func toggleControls() {
+        collapsedByGesture = true
+        withAnimation(.snappy(duration: 0.2)) { controlsCollapsed.toggle() }
+    }
+
+    private func toggleControlCenter() {
+        if showControlHub {
+            closeControlCenter()
+        } else {
+            openControlCenter(at: nil)
+        }
+    }
+
+    private func openControlCenter(at route: SessionControlRoute?) {
+        session.releasePressedInput()
+        keyboardTyping = false
+        controlRequest = SessionControlRequest(route: route, token: controlRequest.token + 1)
+        if !showControlHub {
+            hubDetent = route == nil ? .fraction(0.64) : .large
+        } else if route != nil {
+            hubDetent = .large
+        }
+        withAnimation(.snappy(duration: 0.24)) { showControlHub = true }
+    }
+
+    private func closeControlCenter() {
+        withAnimation(.snappy(duration: 0.24)) { showControlHub = false }
     }
 
     // MARK: - 自动重连与连接模式热切（§4.2 / §4.3）
@@ -312,6 +586,7 @@ struct SessionView: View {
         autoReconnectReason = reason
         isAutoReconnecting = true
         let delay = immediateDelaySec ?? Self.backoffScheduleSec[min(nextAttempt - 1, Self.backoffScheduleSec.count - 1)]
+        nextRetryAt = Date.now.addingTimeInterval(delay)
         autoReconnectTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
             guard !Task.isCancelled, isAutoReconnecting else { return }
@@ -322,14 +597,56 @@ struct SessionView: View {
     private func triggerReconnectNow() {
         autoReconnectTask?.cancel()
         autoReconnectTask = nil
+        nextRetryAt = nil
         isAutoReconnecting = false
         autoReconnectAttempt = 0
         attempt += 1
     }
 
+    /// 网络恢复或回到前台：立即发起下一次自动重连并重置退避预算，
+    /// 但保持自动重连态，本次失败（如信令仍在重建）后继续按退避重试。
+    private func expediteAutoReconnect() {
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        nextRetryAt = nil
+        autoReconnectAttempt = 0
+        isAutoReconnecting = true
+        attempt += 1
+    }
+
+    /// 回到前台时仅对可恢复的断开自动重连；被接管、目标被控、鉴权或权限类断开不得静默重连（防抢占风暴）。
+    private var shouldRecoverOnForeground: Bool {
+        guard wasConnected, !AuthService.uiTestingMock, failure != nil else { return false }
+        if case .ended = session.state {
+            return session.endedRecoverable
+        }
+        if let connectionUiError {
+            return !RCUiErrorCodec.isNonAutoReconnectError(connectionUiError)
+        }
+        return false
+    }
+
+    /// 用户手动停止重连：关闭会话后保留最近的断开原因，展示断开卡片（可返回或重新连接）。
+    private func stopAutoReconnect() {
+        var reason = failure ?? autoReconnectReason
+        if reason == nil {
+            switch session.state {
+            case .reconnecting(_, _, let detail): reason = detail
+            case .switching(let detail): reason = detail
+            default: break
+            }
+        }
+        let lastUiError = session.endedUiError ?? connectionUiError
+        cancelAutoReconnect()
+        session.close()
+        connectionUiError = lastUiError
+        connectionError = reason ?? "已停止自动重连。"
+    }
+
     private func cancelAutoReconnect() {
         autoReconnectTask?.cancel()
         autoReconnectTask = nil
+        nextRetryAt = nil
         isAutoReconnecting = false
         autoReconnectAttempt = 0
         autoReconnectReason = nil
@@ -337,336 +654,12 @@ struct SessionView: View {
 
     private func switchConnectionModeAndReconnect(_ newMode: ConnectionMode) {
         guard newMode.isSupportedByCore else { return }
+        showControlHub = false
         prefs.connectionMode = newMode
         cancelAutoReconnect()
         session.close()
         ToastCenter.shared.show("已切换至\(newMode.shortLabel)模式，正在重建连接…")
         attempt += 1
-    }
-
-    // MARK: - 已连接舞台与分屏触控板
-
-    @ViewBuilder
-    private var connectedStage: some View {
-        if splitLayout {
-            VStack(spacing: 0) {
-                RemoteVideoView(
-                    session: session,
-                    watchOnly: watchMode,
-                    showMouseTools: showMouseTools,
-                    zoomPan: zoomPan,
-                    inputEnabled: false,
-                    previewDeviceID: directAddr == nil ? device.id : nil
-                )
-                .layoutPriority(1)
-
-                splitTrackpadDeck
-
-                if !watchMode {
-                    SessionKeyboardBar(
-                        session: session,
-                        expanded: $keyboardBarExpanded,
-                        stageWidth: stageWidth,
-                        deviceKind: device.kind
-                    )
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: .infinity)
-                    .background(Color(hex: 0x161618))
-                    .onChange(of: keyboardBarExpanded) {
-                        InteractionPrefs.shared.keyboardBarVisible = keyboardBarExpanded
-                    }
-                }
-            }
-            .ignoresSafeArea(.container, edges: [.top, .horizontal])
-        } else {
-            RemoteVideoView(
-                session: session,
-                watchOnly: watchMode,
-                showMouseTools: showMouseTools,
-                zoomPan: zoomPan,
-                previewDeviceID: directAddr == nil ? device.id : nil
-            )
-            .ignoresSafeArea()
-        }
-    }
-
-    private var splitTrackpadDeck: some View {
-        let holdingLeft = session.isSustainedLeftHold
-        return VStack(spacing: 8) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Color.white.opacity(0.04))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(
-                                holdingLeft ? RCColor.accent.opacity(0.75) : Color.white.opacity(0.10),
-                                lineWidth: 1
-                            )
-                    }
-
-                TouchInputView(session: session, zoomPan: zoomPan, watchOnly: watchMode, trackpadOnly: true)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-
-                VStack {
-                    HStack(spacing: 5) {
-                        RabbitIcon(.mouse, size: 12)
-                        Text(holdingLeft ? "左键已按住 · 单指滑动移动窗口或选区" : "精密触控板 · 单指移动 轻点左键 长按滑动拖拽 双指滚轮")
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(holdingLeft ? Color(hex: 0x8AB4FF) : .white.opacity(0.42))
-                    .padding(.top, 9)
-                    Spacer()
-                }
-                .allowsHitTesting(false)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            HStack(spacing: 8) {
-                splitHoldableLeftButton
-                splitMouseButton(
-                    session.isDragLocked ? "释放拖拽" : "拖拽锁定",
-                    id: "splitpad.drag",
-                    active: session.isDragLocked
-                ) {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    session.toggleLeftMouseHold()
-                }
-                splitMouseButton("右键", id: "splitpad.right") {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    session.clickMouse("right")
-                }
-            }
-            .frame(height: 36)
-        }
-        .frame(maxWidth: horizontalClass == .regular ? 640 : .infinity)
-        .padding(.horizontal, 10)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
-        .frame(maxWidth: .infinity)
-        .frame(height: 226)
-        .background(Color(hex: 0x161618))
-    }
-
-    private var splitHoldableLeftButton: some View {
-        HoldableLeftMouseButton(session: session) { active in
-            Text("左键")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(
-                    active ? RCColor.accent : Color.white.opacity(0.09),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(active ? RCColor.accent : .white.opacity(0.08), lineWidth: 1)
-                }
-        }
-        .accessibilityIdentifier("splitpad.left")
-    }
-
-    private func splitMouseButton(_ title: String, id: String, active: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(
-                    active ? RCColor.accent : Color.white.opacity(0.09),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(active ? RCColor.accent : .white.opacity(0.08), lineWidth: 1)
-                }
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(id)
-    }
-
-    // MARK: - 顶部悬浮控制胶囊与遥测
-
-    private var sessionTopBar: some View {
-        let wide = viewportSize.width > viewportSize.height && stageWidth >= 600 && !dynamicTypeSize.isAccessibilitySize
-        let leading = inputPrefs.controlsLeading
-        return Group {
-            if wide {
-                HStack(alignment: .top, spacing: 10) {
-                    if leading { floatingControls.fixedSize() } else { sessionStatistics(inline: true) }
-                    Spacer(minLength: 0)
-                    if leading { sessionStatistics(inline: true) } else { floatingControls.fixedSize() }
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    floatingControls.frame(maxWidth: .infinity, alignment: leading ? .leading : .trailing)
-                    sessionStatistics(inline: false)
-                }
-            }
-        }
-        .opacity(inputPrefs.hudAlpha)
-        .safeAreaPadding(.top, verticalClass == .compact ? 6 : 8)
-        .safeAreaPadding(.horizontal, wide ? 14 : 12)
-    }
-
-    @ViewBuilder private func sessionStatistics(inline: Bool) -> some View {
-        if prefs.showHUD && session.isConnected && !controlsCollapsed {
-            SessionHUD(startedAt: startedAt, hud: session.hud, codec: session.activeCodec,
-                       fallbackTransport: session.activeTransport, inline: inline)
-                .allowsHitTesting(false)
-        }
-    }
-
-    @ViewBuilder private var floatingControls: some View {
-        let isLandscape = verticalClass == .compact
-        let barHeight: CGFloat = isLandscape ? 34 : 40
-        if controlsCollapsed {
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                withAnimation(.easeOut(duration: 0.18)) { controlsCollapsed = false }
-            } label: {
-                RabbitIcon(.settings, size: isLandscape ? 16 : 18)
-                    .foregroundStyle(.white)
-                    .frame(width: barHeight, height: barHeight)
-                    .background(RCColor.hudBg, in: Circle())
-                    .overlay {
-                        Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1)
-                    }
-                    .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
-            }
-            .accessibilityLabel("展开会话控制栏")
-            .accessibilityIdentifier("session.expandControls")
-        } else {
-            HStack(spacing: 6) {
-                if zoomPan.isZoomed && inputPrefs.controlsLeading == false {
-                    zoomResetChip(height: barHeight, compact: isLandscape)
-                }
-
-                HStack(spacing: 0) {
-                    Button {
-                        if session.isConnected { confirmExit = true } else {
-                            cancelAutoReconnect()
-                            dismiss()
-                        }
-                    } label: {
-                        RabbitIcon(.close, size: isLandscape ? 15 : 17)
-                            .frame(width: barHeight, height: barHeight)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("退出远程协助")
-                    .accessibilityIdentifier("session.exit")
-
-                    pillDivider
-
-                    if (session.isConnected || AuthService.uiTestingMock) && !watchMode {
-                        Button {
-                            toggleQuickTouchMode()
-                        } label: {
-                            HStack(spacing: 4) {
-                                RabbitIcon(inputPrefs.touchMode == .trackpad ? .mouse : .cursor, size: isLandscape ? 13 : 15)
-                                Text(inputPrefs.touchMode == .trackpad ? "触控板" : "直触")
-                            }
-                            .padding(.horizontal, isLandscape ? 8 : 10)
-                            .frame(minHeight: barHeight)
-                            .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("切换触控模式，当前为\(inputPrefs.touchMode.label)")
-                        .accessibilityIdentifier("session.quickTouchMode")
-
-                        pillDivider
-                    }
-
-                    Button {
-                        session.releasePressedInput()
-                        if usesSideInspector && showControlHub {
-                            withAnimation(.snappy(duration: 0.22)) { showControlHub = false }
-                        } else {
-                            hubTool = nil
-                            hubDetent = .fraction(0.64)
-                            withAnimation(.snappy(duration: 0.22)) { showControlHub = true }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            RabbitIcon(watchMode ? .eye : .settings, size: isLandscape ? 14 : 16)
-                                .foregroundStyle(
-                                    (usesSideInspector && showControlHub)
-                                        ? RCColor.accent
-                                        : (watchMode ? Color(hex: 0x8AB4FF) : .white)
-                                )
-                            Text(watchMode ? "观看" : "控制")
-                        }
-                        .padding(.horizontal, isLandscape ? 8 : 10)
-                        .frame(minHeight: barHeight)
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityIdentifier("session.controlCenter")
-
-                    pillDivider
-
-                    Button {
-                        withAnimation(.easeOut(duration: 0.18)) { controlsCollapsed = true }
-                    } label: {
-                        RabbitIcon(.chevronUp, size: 13)
-                            .frame(width: isLandscape ? 28 : 34, height: barHeight)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("收起会话控制栏")
-                    .accessibilityIdentifier("session.collapseControls")
-                }
-                .font(isLandscape ? .caption.bold() : .subheadline.weight(.semibold))
-                .foregroundStyle(.white)
-                .background(RCColor.hudBg, in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1)
-                }
-                .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
-
-                if zoomPan.isZoomed && inputPrefs.controlsLeading {
-                    zoomResetChip(height: barHeight, compact: isLandscape)
-                }
-            }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 28)
-                    .onEnded { value in
-                        if value.translation.width < -36, !inputPrefs.controlsLeading {
-                            withAnimation(.spring(duration: 0.25)) { inputPrefs.controlsLeading = true }
-                        } else if value.translation.width > 36, inputPrefs.controlsLeading {
-                            withAnimation(.spring(duration: 0.25)) { inputPrefs.controlsLeading = false }
-                        }
-                    }
-            )
-        }
-    }
-
-    private var pillDivider: some View {
-        Divider().frame(height: 14).overlay(.white.opacity(0.22))
-    }
-
-    private func zoomResetChip(height: CGFloat, compact: Bool) -> some View {
-        Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            zoomPan.reset()
-        } label: {
-            Text(String(format: "%.1f× 还原", zoomPan.displayScale))
-                .font((compact ? Font.caption2 : Font.caption).monospacedDigit().weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, compact ? 9 : 11)
-                .frame(height: height)
-                .background(RCColor.accent.opacity(0.92), in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 1)
-                }
-                .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
-        }
-        .accessibilityLabel("还原画面缩放 \(String(format: "%.1f", zoomPan.displayScale)) 倍")
-        .accessibilityIdentifier("session.resetZoom")
-        .transition(.scale(scale: 0.9).combined(with: .opacity))
-    }
-
-    private func toggleQuickTouchMode() {
-        UISelectionFeedbackGenerator().selectionChanged()
-        let next: TouchInputMode = inputPrefs.touchMode == .trackpad ? .directTouch : .trackpad
-        inputPrefs.touchMode = next
-        ToastCenter.shared.show(next == .trackpad ? "已切换为精密触控板" : "已切换为直点触控")
     }
 
     // MARK: - 连接中 / 自动重连 / 断开常驻状态卡
@@ -692,38 +685,6 @@ struct SessionView: View {
         }
     }
 
-    @ViewBuilder
-    private var connectionModeSegmentedStrip: some View {
-        if directAddr == nil {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("连接模式")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.55))
-                HStack(spacing: 6) {
-                    ForEach(ConnectionMode.allCases) { item in
-                        let selected = prefs.connectionMode == item
-                        Button {
-                            guard !selected else { return }
-                            switchConnectionModeAndReconnect(item)
-                        } label: {
-                            Text(item.shortLabel)
-                                .font(.caption.weight(selected ? .semibold : .regular))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity, minHeight: 32)
-                                .background(
-                                    selected ? RCColor.accent : Color.white.opacity(0.08),
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!item.isSupportedByCore)
-                        .accessibilityIdentifier("session.connMode.\(item.rawValue)")
-                    }
-                }
-            }
-        }
-    }
-
     private var reconnectingCard: some View {
         let currentAttempt: Int
         let maxAttempts: Int
@@ -742,259 +703,39 @@ struct SessionView: View {
             maxAttempts = Self.maxAutoReconnectAttempts
             detailText = autoReconnectReason ?? "网络波动，正在尝试恢复连接…"
         }
-
-        return VStack(spacing: 16) {
-            HStack(spacing: 12) {
-                ProgressView().tint(RCColor.accent)
-                    .frame(width: 42, height: 42)
-                    .background(RCColor.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("正在自动重连 (\(currentAttempt)/\(max(currentAttempt, maxAttempts)))")
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                    Text(detailText)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.68))
-                        .lineLimit(2)
-                }
-                Spacer(minLength: 0)
-            }
-
-            connectionModeSegmentedStrip
-
-            HStack(spacing: 10) {
-                Button {
-                    cancelAutoReconnect()
-                    session.close()
-                } label: {
-                    Text("停止重连")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, minHeight: 40)
-                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    triggerReconnectNow()
-                } label: {
-                    Text("立即重试")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, minHeight: 40)
-                        .background(RCColor.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("session.reconnectNow")
-            }
-        }
-        .padding(20)
-        .frame(maxWidth: 380)
-        .background(RCColor.hudBg, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-        }
-        .shadow(color: .black.opacity(0.32), radius: 20, y: 8)
-        .padding(.horizontal, 20)
-        .accessibilityIdentifier("session.reconnectingCard")
-    }
-
-    private var connectingCard: some View {
-        let step = Self.connectionProgressStep(for: session.state)
-        let isCompact = verticalClass == .compact
-        return VStack(spacing: isCompact ? 14 : 18) {
-            HStack(spacing: 12) {
-                RabbitIcon(directAddr != nil ? .server : .computer, size: 22)
-                    .foregroundStyle(RCColor.accent)
-                    .frame(width: 44, height: 44)
-                    .background(RCColor.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(device.name)
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Text("\(targetSubtitle) · \(watchMode ? "仅查看" : "远程控制")")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.62))
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-
-            HStack(spacing: 6) {
-                ForEach(1...4, id: \.self) { idx in
-                    Capsule()
-                        .fill(idx <= step ? RCColor.accent : Color.white.opacity(0.14))
-                        .frame(height: 4)
-                }
-            }
-            .animation(.easeOut(duration: 0.22), value: step)
-
-            HStack(spacing: 10) {
-                ProgressView().tint(.white).controlSize(.small)
-                Text(session.state == .idle ? "正在准备连接通道…" : session.state.displayText)
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.88))
-                Spacer()
-                Button("取消") {
-                    cancelAutoReconnect()
-                    dismiss()
-                }
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.white.opacity(0.75))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.white.opacity(0.10), in: Capsule())
-            }
-        }
-        .padding(20)
-        .frame(maxWidth: 360)
-        .background(RCColor.hudBg, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-        }
-        .shadow(color: .black.opacity(0.32), radius: 20, y: 8)
-        .padding(.horizontal, 20)
+        return SessionReconnectingCard(
+            attempt: currentAttempt,
+            maxAttempts: maxAttempts,
+            detail: detailText,
+            nextRetryAt: isAutoReconnecting ? nextRetryAt : nil,
+            connectionMode: directAddr == nil ? prefs.connectionMode : nil,
+            onSelectMode: switchConnectionModeAndReconnect,
+            onStop: stopAutoReconnect,
+            onRetryNow: triggerReconnectNow
+        )
     }
 
     private func disconnectedCard(reason: String) -> some View {
-        let isCompact = verticalClass == .compact
-        let cardTitle: String = {
-            if session.wasPreempted || session.endedUiError?.code == RCErrorCodes.sessionPreempted {
-                return "连接已被接管"
-            }
-            if session.wasBusyControlled
-                || session.endedUiError?.code == RCErrorCodes.signalTargetInSession
-                || connectionUiError?.code == RCErrorCodes.signalTargetInSession {
-                return "目标设备正在被控制"
-            }
-            return "连接已结束"
-        }()
-        return ScrollView {
-            VStack(spacing: isCompact ? 12 : 16) {
-                HStack(spacing: 12) {
-                    RabbitIcon(.sessionEnded, size: 22)
-                        .foregroundStyle(RCColor.warning)
-                        .frame(width: 42, height: 42)
-                        .background(RCColor.warning.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(cardTitle)
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                        Text(device.name)
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.6))
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                }
-
-                if let uiErr = session.endedUiError ?? connectionUiError {
-                    RCInlineErrorView(error: uiErr, onDarkStage: true)
-                } else {
-                    Text(reason)
-                        .font(.callout)
-                        .foregroundStyle(.white.opacity(0.88))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .textSelection(.enabled)
-                }
-
-                connectionModeSegmentedStrip
-
-                HStack(spacing: 10) {
-                    RabbitIcon(.lock, size: 16)
-                        .foregroundStyle(.white.opacity(0.55))
-                    Group {
-                        if showRetryPassword {
-                            TextField("远端连接密码（如需）", text: $retryPassword)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                        } else {
-                            SecureField("远端连接密码（如需）", text: $retryPassword)
-                        }
-                    }
-                    .textContentType(.password)
-                    .submitLabel(.go)
-                    .onSubmit { triggerReconnectNow() }
-                    .foregroundStyle(.white)
-
-                    if !retryPassword.isEmpty {
-                        Button {
-                            showRetryPassword.toggle()
-                        } label: {
-                            RabbitIcon(showRetryPassword ? .eyeOff : .eye, size: 16)
-                                .foregroundStyle(.white.opacity(0.65))
-                                .frame(width: 28, height: 28)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(showRetryPassword ? "隐藏密码" : "显示密码")
-                    }
-                }
-                .padding(.horizontal, 12)
-                .frame(minHeight: 42)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-                }
-
-                HStack(spacing: 10) {
-                    Button {
-                        cancelAutoReconnect()
-                        dismiss()
-                    } label: {
-                        Text("返回")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity, minHeight: 42)
-                            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        triggerReconnectNow()
-                    } label: {
-                        Text("重新连接")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity, minHeight: 42)
-                            .background(RCColor.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(20)
-            .frame(maxWidth: 380)
-            .background(RCColor.hudBg, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-            }
-            .shadow(color: .black.opacity(0.32), radius: 20, y: 8)
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 20)
-            .padding(.vertical, isCompact ? 12 : 24)
-        }
-        .scrollBounceBehavior(.basedOnSize)
-        .scrollDismissesKeyboard(.interactively)
-        .safeAreaPadding(.top, isCompact ? 42 : 64)
-    }
-
-    private var mockPreviewStage: some View {
-        VStack(spacing: 8) {
-            RabbitIcon(watchMode ? .eye : .computer, size: 28)
-                .foregroundStyle(.white.opacity(0.65))
-            Text("会话预览")
-                .font(.headline)
-                .foregroundStyle(.white)
-            Text("\(device.name) · \(watchMode ? "仅查看" : inputPrefs.touchMode.label)")
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.55))
-        }
+        let preempted = session.wasPreempted
+            || session.endedUiError?.code == RCErrorCodes.sessionPreempted
+            || connectionUiError?.code == RCErrorCodes.sessionPreempted
+        let busy = session.wasBusyControlled
+            || session.endedUiError?.code == RCErrorCodes.signalTargetInSession
+            || connectionUiError?.code == RCErrorCodes.signalTargetInSession
+        return SessionDisconnectedCard(
+            title: preempted ? "连接已被接管" : (busy ? "目标设备正在被控制" : "连接已结束"),
+            deviceName: device.name,
+            reason: reason,
+            uiError: session.endedUiError ?? connectionUiError,
+            connectionMode: directAddr == nil ? prefs.connectionMode : nil,
+            password: $retryPassword,
+            onSelectMode: switchConnectionModeAndReconnect,
+            onBack: {
+                cancelAutoReconnect()
+                dismiss()
+            },
+            onReconnect: triggerReconnectNow
+        )
     }
 
     private func openSession() async {
@@ -1009,7 +750,9 @@ struct SessionView: View {
             return
         }
         let id = device.id.replacingOccurrences(of: " ", with: "")
-        if id.count == 9, RuntimeService.shared.signalRunning {
+        let signalReady = id.count == 9 ? await RuntimeService.shared.waitForSignalReady() : false
+        guard !Task.isCancelled else { return }
+        if id.count == 9, signalReady {
             do {
                 let result = try await RuntimeService.connect(
                     targetID: id,

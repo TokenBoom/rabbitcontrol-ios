@@ -5,6 +5,7 @@ struct Device: Identifiable, Hashable {
     enum Kind: String, Hashable {
         case mac
         case windows
+        case linux
         case phone
         case tablet
     }
@@ -44,22 +45,41 @@ extension Device.Kind {
     var icon: RabbitIcon.Name {
         switch self {
         case .mac: .computer
-        case .windows: .desktopPC
+        case .windows, .linux: .desktopPC
         case .phone: .phone
         case .tablet: .tablet
         }
     }
 
-    /// 由服务端 os 字段推断设备类型。
+    private static let linuxFamilies = [
+        "linux", "ubuntu", "debian", "fedora", "centos", "rhel", "arch", "manjaro", "suse", "mint", "deepin", "uos", "kylin",
+    ]
+
+    /// 由服务端 os 字段推断设备类型（兼容 `macOS 15.1`、`Windows 11`、`Ubuntu 24.04` 等带版本号的写法）。
     init(osString: String) {
-        switch osString.lowercased() {
-        case "macos", "mac": self = .mac
-        case "windows", "win": self = .windows
+        let os = osString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch os {
         case "ipados", "tablet": self = .tablet
         case "ios", "android", "phone": self = .phone
-        default: self = .mac
+        default:
+            if os.contains("mac") || os.contains("darwin") || os == "osx" {
+                self = .mac
+            } else if os.hasPrefix("win") {
+                self = .windows
+            } else if Self.linuxFamilies.contains(where: { os.contains($0) }) {
+                self = .linux
+            } else if os.hasPrefix("ipados") {
+                self = .tablet
+            } else if os.hasPrefix("ios") || os.hasPrefix("android") {
+                self = .phone
+            } else {
+                self = .mac
+            }
         }
     }
+
+    /// 是否为 Windows / Linux 键位体系（Ctrl 组合键，而非 ⌘）。
+    var usesPCShortcuts: Bool { self == .windows || self == .linux }
 }
 
 extension Device.Wallpaper {

@@ -218,10 +218,21 @@ nonisolated struct TerminalScreenBuffer: Equatable, Sendable {
         }
     }
 
+    /// CSI 数值参数上限：远端可输出任意长度的数字，钳制后光标运算不会整数溢出。
+    static let maxCSIParameter = 9_999
+
+    static func clampedCSIParameter(_ raw: Substring) -> Int {
+        if let value = Int(raw) {
+            return min(max(value, 0), maxCSIParameter)
+        }
+        // 超出 Int 范围的纯数字按上限处理，其余非法内容视为缺省 0。
+        return !raw.isEmpty && raw.utf8.allSatisfy({ (48...57).contains($0) }) ? maxCSIParameter : 0
+    }
+
     private mutating func handleCSI(params: String, finalByte: Character) {
         let isPrivate = params.hasPrefix("?")
         let cleanParams = isPrivate ? String(params.dropFirst()) : params
-        let nums = cleanParams.split(separator: ";", omittingEmptySubsequences: false).map { Int($0) ?? 0 }
+        let nums = cleanParams.split(separator: ";", omittingEmptySubsequences: false).map(Self.clampedCSIParameter)
         let first = nums.first ?? 0
 
         if isPrivate {
@@ -345,8 +356,22 @@ nonisolated struct TerminalScreenBuffer: Equatable, Sendable {
         }
     }
 
+    /// 纯文本快照（回滚历史 + 当前屏幕，去掉行尾空白），供测试与诊断读取终端输出。
+    func plainText() -> String {
+        let activeGrid = usingAltScreen ? altGrid : (scrollback + primaryGrid)
+        return activeGrid
+            .map { row in
+                var text = String(row.map(\.char))
+                while text.last == " " { text.removeLast() }
+                return text
+            }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .newlines)
+    }
+
     /// 渲染为带 ANSI 色彩的 `AttributedString`（自动裁剪尾部空白列与底部未使用的空行）。
-    func renderAttributedString() -> AttributedString {
+    /// `maxLines` 只保留最后若干行，避免持续输出时每次刷新都为整段回滚历史重建富文本。
+    func renderAttributedString(maxLines: Int = .max) -> AttributedString {
         let activeGrid = usingAltScreen ? altGrid : (scrollback + primaryGrid)
         var lastNonEmptyRow = activeGrid.count - 1
         while lastNonEmptyRow >= 0 {
@@ -359,8 +384,9 @@ nonisolated struct TerminalScreenBuffer: Equatable, Sendable {
         }
         guard lastNonEmptyRow >= 0 else { return AttributedString("") }
 
+        let firstRow = max(0, lastNonEmptyRow - max(1, maxLines) + 1)
         var result = AttributedString()
-        for rowIdx in 0...lastNonEmptyRow {
+        for rowIdx in firstRow...lastNonEmptyRow {
             let row = activeGrid[rowIdx]
             var lastCol = row.count - 1
             while lastCol >= 0 && row[lastCol].char == " " {

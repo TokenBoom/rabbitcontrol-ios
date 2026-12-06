@@ -57,6 +57,10 @@ final class SessionService {
     private var audioInterrupted = false
     private var activeOutputPorts: [String] = []
     private var audioObservers: [NSObjectProtocol] = []
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    private var backgroundKeepAlive: UIBackgroundTaskIdentifier = .invalid
+    /// 切到后台时由本服务暂停的视频流（纯工具会话本就暂停，不在此列），回到前台时恢复。
+    private var mediaPausedForBackground = false
     private var playbackRetry: Task<Void, Never>?
     private let audioLog = Logger(subsystem: "com.rabbitcontrol.ios", category: "SessionAudio")
     private var nextAudioSample = ContinuousClock.now
@@ -750,6 +754,11 @@ final class SessionService {
     }
 
     func close() {
+        endBackgroundKeepAlive()
+        mediaPausedForBackground = false
+        textInputTail?.cancel()
+        textInputTail = nil
+        pendingTextJobs = 0
         previousAudioCounts = nil
         lastAudioState = ""
         let closingSessionID = sessionID
@@ -1248,6 +1257,8 @@ final class SessionService {
     }
     /// 会话级修饰键锁存状态（单击 sticky 配合下一次键鼠操作生效，双击 locked 常驻保持）。
     private(set) var modifierLatch = ModifierLatch()
+    /// 外接键盘上仍被按住的物理键：消费屏幕修饰键锁存时不得把它们从远端抬起。
+    private var hardwareHeldKeys = Set<UInt16>()
     /// 单元测试专用的输入事件旁路捕获钩子（非 nil 时不经底层 FFI 直接记录序列化前的输入字典）。
     var inputTestSink: (([String: Any]) -> Void)?
 
@@ -1272,6 +1283,7 @@ final class SessionService {
         }
         pressedButtons.removeAll()
         pressedKeys.removeAll()
+        hardwareHeldKeys.removeAll()
         if isDragLocked { isDragLocked = false }
         if isLeftMouseHeld { isLeftMouseHeld = false }
     }
@@ -1284,7 +1296,7 @@ final class SessionService {
             if os.contains("mac") || os.contains("darwin") { return false }
             if os.contains("win") || os.contains("linux") { return true }
         }
-        return deviceKind == .windows
+        return deviceKind?.usesPCShortcuts ?? false
     }
 
     /// 切换修饰键锁存状态（空闲 → 单次 sticky → 双击常驻 locked → 释放），并同步远端修饰键按下/抬起。
@@ -1304,7 +1316,7 @@ final class SessionService {
     func consumeStickyModifiersAfterPointerAction() {
         guard !modifierLatch.isEmpty else { return }
         let activeBefore = modifierLatch.consumeForKeyPress()
-        let keepLocked = Set(modifierLatch.activeCodes)
+        let keepLocked = Set(modifierLatch.activeCodes).union(hardwareHeldKeys)
         for code in activeBefore.reversed() where !keepLocked.contains(code) {
             if pressedKeys.remove(code) != nil {
                 sendRawInputAllowingRelease(["kind": "key", "scancode": code, "pressed": false, "modifiers": UInt8(0)])
@@ -1413,6 +1425,41 @@ final class SessionService {
         }
     }
 
+    /// 屏幕修饰键与外接键盘共用的修饰键扫描码。
+    static let modifierScancodes: Set<UInt16> = [
+        RemoteScancode.control, RemoteScancode.shift, RemoteScancode.alt, RemoteScancode.meta,
+    ]
+
+    /// 外接键盘物理按键直通：按下与抬起各自独立发送，被控端据此处理按住、组合键与连发。
+    /// - 屏幕修饰键处于单次（sticky）锁存时，非修饰键按下会消费锁存：按键按下后随即弹起单次修饰键
+    ///   （物理上仍按住的同名修饰键除外）；
+    /// - 物理修饰键抬起时若屏幕上同一修饰键仍处于锁存态，保持远端按下，与屏幕显示一致。
+    func sendHardwareKey(scancode: UInt16, pressed: Bool) {
+        let isModifier = Self.modifierScancodes.contains(scancode)
+        if pressed {
+            guard canSendInput else { return }
+            hardwareHeldKeys.insert(scancode)
+            guard !isModifier, !modifierLatch.isEmpty else {
+                sendKey(scancode: scancode, pressed: true)
+                return
+            }
+            let latched = modifierLatch.consumeForKeyPress()
+            let keepLocked = Set(modifierLatch.activeCodes).union(hardwareHeldKeys)
+            for code in latched where !pressedKeys.contains(code) {
+                sendKey(scancode: code, pressed: true)
+            }
+            sendKey(scancode: scancode, pressed: true)
+            for code in latched.reversed() where !keepLocked.contains(code) {
+                sendKey(scancode: code, pressed: false)
+            }
+        } else {
+            hardwareHeldKeys.remove(scancode)
+            guard pressedKeys.contains(scancode) else { return }
+            if isModifier, modifierLatch.mode(for: scancode) != nil { return }
+            sendKey(scancode: scancode, pressed: false)
+        }
+    }
+
     private func sendInput(_ fields: [String: Any]) {
         guard canSendInput else { return }
         if let sink = inputTestSink {
@@ -1446,7 +1493,7 @@ final class SessionService {
     func tapKey(_ key: UInt16, modifiers: [UInt16] = []) {
         guard canSendInput else { return }
         let latched = modifierLatch.consumeForKeyPress()
-        let keepLocked = Set(modifierLatch.activeCodes)
+        let keepLocked = Set(modifierLatch.activeCodes).union(hardwareHeldKeys)
         var combined = latched
         for code in modifiers where !combined.contains(code) {
             combined.append(code)
@@ -1458,6 +1505,103 @@ final class SessionService {
         sendKey(scancode: key, pressed: false)
         for code in combined.reversed() where !keepLocked.contains(code) {
             sendKey(scancode: code, pressed: false)
+        }
+    }
+
+    // MARK: - 文本输入（按键 + 剪贴板粘贴，保持原始顺序）
+
+    /// 一段待输入文本按顺序拆分后的片段：可映射为物理按键的字符直接敲击，其余（中文、Emoji 等）经远端剪贴板粘贴。
+    enum TypedTextSegment: Equatable {
+        case keys([RemoteKeys.Stroke])
+        case enter
+        case paste(String)
+    }
+
+    enum TextInputOutcome: Equatable {
+        case typed
+        case pasted
+        case clipboardDisabled
+    }
+
+    static func segmentTypedText(_ text: String) -> [TypedTextSegment] {
+        var segments: [TypedTextSegment] = []
+        var strokes: [RemoteKeys.Stroke] = []
+        var pasteBuffer = ""
+        func flushStrokes() {
+            if !strokes.isEmpty { segments.append(.keys(strokes)); strokes.removeAll() }
+        }
+        func flushPaste() {
+            if !pasteBuffer.isEmpty { segments.append(.paste(pasteBuffer)); pasteBuffer = "" }
+        }
+        for ch in text {
+            if ch == "\n" || ch == "\r" || ch == "\r\n" {
+                flushPaste()
+                flushStrokes()
+                segments.append(.enter)
+            } else if let mapped = RemoteKeys.strokes(for: String(ch)) {
+                flushPaste()
+                strokes.append(contentsOf: mapped)
+            } else {
+                flushStrokes()
+                pasteBuffer.append(ch)
+            }
+        }
+        flushPaste()
+        flushStrokes()
+        return segments
+    }
+
+    private var textInputTail: Task<Void, Never>?
+    private var pendingTextJobs = 0
+    /// 远端剪贴板写入与粘贴快捷键走不同通道，粘贴前预留同步时间，粘贴后再继续后续按键以保持顺序。
+    private static let clipboardSyncDelay: Duration = .milliseconds(180)
+    private static let pasteSettleDelay: Duration = .milliseconds(80)
+
+    /// 按原始顺序把文本输入到远端；含中文等无法映射为按键的字符时，经远端剪贴板同步后自动发送粘贴快捷键。
+    @discardableResult
+    func typeText(_ text: String, prefersPC: Bool) -> TextInputOutcome {
+        guard canSendInput else { return .typed }
+        let segments = Self.segmentTypedText(text)
+        guard !segments.isEmpty else { return .typed }
+        let needsClipboard = segments.contains { if case .paste = $0 { true } else { false } }
+        if !needsClipboard && pendingTextJobs == 0 {
+            for segment in segments { performKeySegment(segment) }
+            return .typed
+        }
+        pendingTextJobs += 1
+        let previous = textInputTail
+        let pasteModifier: UInt16 = prefersPC ? 0x1d : 0xe05b
+        textInputTail = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            defer { self.pendingTextJobs -= 1 }
+            for segment in segments {
+                guard !Task.isCancelled, self.canSendInput else { return }
+                if case .paste(let chunk) = segment {
+                    guard self.clipboardEnabled, self.sendClipboard(chunk) else { continue }
+                    try? await Task.sleep(for: Self.clipboardSyncDelay)
+                    guard self.canSendInput else { return }
+                    self.tapKey(0x2f, modifiers: [pasteModifier])
+                    try? await Task.sleep(for: Self.pasteSettleDelay)
+                } else {
+                    self.performKeySegment(segment)
+                }
+            }
+        }
+        guard needsClipboard else { return .typed }
+        return clipboardEnabled ? .pasted : .clipboardDisabled
+    }
+
+    private func performKeySegment(_ segment: TypedTextSegment) {
+        switch segment {
+        case .keys(let strokes):
+            for stroke in strokes {
+                tapKey(stroke.key, modifiers: stroke.shift ? [0x2a] : [])
+            }
+        case .enter:
+            tapKey(0x1c)
+        case .paste:
+            break
         }
     }
 
@@ -1679,6 +1823,52 @@ final class SessionService {
             audioLog.notice("state=\(state, privacy: .public) input=\(incoming) returned=\(completed) pcm_signal=\(signal) meter_signal=\(audibleMeters)/\(meters) reprimes=\(gaps) dropped_samples=\(dropped) rebuilds=\(recoveries) route=\(route, privacy: .public) volume=\(session.outputVolume)")
             lastAudioState = state
         }
+    }
+
+    // MARK: - 后台短暂保活
+
+    /// 会话在途时切到后台，申请一段系统后台执行时间（约 30 秒）：
+    /// 短暂离开（切到其他 App 复制验证码、回一条消息）再回来，连接仍在，不必重连；
+    /// 后台时间用尽后进程照常挂起，回到前台走既有的自动重连。
+    /// 后台期间暂停视频流：被控端停止编码推流、本机不在后台解码与播放声音，只保留控制与工具通道（在途文件传输不中断）。
+    func observeAppLifecycle() {
+        guard lifecycleObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        lifecycleObservers = [
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.enterBackground() }
+            },
+            center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.enterForeground() }
+            },
+        ]
+    }
+
+    private func enterBackground() {
+        guard sessionID != nil else { return }
+        if backgroundKeepAlive == .invalid {
+            backgroundKeepAlive = UIApplication.shared.beginBackgroundTask(withName: "rabbitcontrol.session.keepalive") { [weak self] in
+                MainActor.assumeIsolated { self?.endBackgroundKeepAlive() }
+            }
+        }
+        if isConnected, !mediaPaused {
+            mediaPausedForBackground = true
+            setMediaPaused(true)
+        }
+    }
+
+    private func enterForeground() {
+        endBackgroundKeepAlive()
+        guard mediaPausedForBackground else { return }
+        mediaPausedForBackground = false
+        // 恢复推流时会同步声音选择并请求关键帧，画面随即刷新
+        if sessionID != nil { setMediaPaused(false) }
+    }
+
+    private func endBackgroundKeepAlive() {
+        guard backgroundKeepAlive != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundKeepAlive)
+        backgroundKeepAlive = .invalid
     }
 
     func observeAudioSession() {

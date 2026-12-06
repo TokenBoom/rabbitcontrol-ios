@@ -54,6 +54,9 @@ struct RabbitIcon: View {
         case checkmark = "icon-checkmark"
         case restart = "icon-restart"
         case power = "icon-power"
+        case appearance = "icon-appearance"
+        case info = "icon-info"
+        case history = "icon-history"
     }
 
     let name: Name

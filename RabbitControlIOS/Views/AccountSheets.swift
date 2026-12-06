@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// 修改密码弹层（`embeddedInSplit` 为 true 时作为 iPad 设置右栏内嵌表单渲染）。
+/// 修改密码弹层（`embedded` 为 true 时作为 iPad 设置右栏内嵌表单渲染）。
 struct ChangePasswordSheet: View {
-    var embeddedInSplit = false
+    var embedded = false
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focus: Field?
     private enum Field { case current, new, confirm }
@@ -11,11 +11,16 @@ struct ChangePasswordSheet: View {
     @State private var confirm = ""
     @State private var isWorking = false
     @State private var uiError: RCUiError?
+    @State private var shakeTrigger = 0
 
     private var auth: AuthService { .shared }
+    private var strength: LoginValidation.PasswordStrength { LoginValidation.evaluatePassword(new) }
+    private var reusesCurrent: Bool { !new.isEmpty && new == current }
+    private var mismatch: Bool { !confirm.isEmpty && new != confirm }
+    private var confirmed: Bool { !confirm.isEmpty && new == confirm && new.count >= 8 }
 
     var body: some View {
-        if embeddedInSplit {
+        if embedded {
             formBody
         } else {
             NavigationStack {
@@ -34,45 +39,103 @@ struct ChangePasswordSheet: View {
     }
 
     private var formBody: some View {
-        Form {
-            Section("验证与设置新密码") {
-                SecureField("当前密码", text: $current)
-                    .textContentType(.password).focused($focus, equals: .current)
-                    .submitLabel(.next).onSubmit { focus = .new }
-                SecureField("新密码(至少 8 位)", text: $new)
-                    .textContentType(.newPassword).focused($focus, equals: .new)
-                    .submitLabel(.next).onSubmit { focus = .confirm }
-                SecureField("确认新密码", text: $confirm)
-                    .textContentType(.newPassword).focused($focus, equals: .confirm)
-                    .submitLabel(.done).onSubmit(submit)
-                if !confirm.isEmpty && new != confirm { Text("两次输入的新密码不一致").foregroundStyle(.red) }
-            }
-            if let uiError {
-                Section {
+        ScrollView {
+            VStack(spacing: 22) {
+                VStack(spacing: 10) {
+                    RCIconTile(icon: .security, tint: RCTint.indigo, size: 56, filled: true)
+                        .shadow(color: RCTint.indigo.opacity(0.3), radius: 12, y: 6)
+                    Text("为「\(auth.session?.email ?? "当前账号")」设置新的登录密码。新密码至少 8 位，且不能与当前密码相同。")
+                        .font(.footnote)
+                        .foregroundStyle(RCColor.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                VStack(alignment: .leading, spacing: 12) {
+                    RCSecureInput(
+                        label: "当前密码",
+                        text: $current,
+                        focus: $focus,
+                        field: .current,
+                        identifier: "changePassword.current"
+                    ) { focus = .new }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        RCSecureInput(
+                            label: "新密码（至少 8 位）",
+                            text: $new,
+                            focus: $focus,
+                            field: .new,
+                            contentType: .newPassword,
+                            tone: reusesCurrent ? .error : .normal,
+                            identifier: "changePassword.new"
+                        ) { focus = .confirm }
+                        if reusesCurrent {
+                            RCFormHint(text: "新密码不能与当前密码相同", tone: .negative)
+                        } else if !new.isEmpty {
+                            LoginPasswordStrengthMeter(strength: strength)
+                                .transition(.opacity)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        RCSecureInput(
+                            label: "确认新密码",
+                            text: $confirm,
+                            focus: $focus,
+                            field: .confirm,
+                            contentType: .newPassword,
+                            submitLabel: .done,
+                            tone: mismatch ? .error : (confirmed ? .valid : .normal),
+                            identifier: "changePassword.confirm",
+                            onSubmit: submit
+                        )
+                        if mismatch {
+                            RCFormHint(text: "两次输入的新密码不一致", tone: .negative)
+                        }
+                    }
+                }
+
+                if let uiError {
                     RCInlineErrorView(error: uiError, onDismiss: {
                         self.uiError = nil
                     })
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
-            }
-            if embeddedInSplit {
-                Section {
-                    Button {
-                        submit()
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if isWorking { ProgressView().padding(.trailing, 6) }
+
+                if embedded {
+                    Button(action: submit) {
+                        HStack(spacing: 8) {
+                            if isWorking {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(.white)
+                            }
                             Text(isWorking ? "提交中…" : "保存新密码")
-                                .fontWeight(.semibold)
-                            Spacer()
                         }
                     }
+                    .buttonStyle(LoginPrimaryButtonStyle(enabled: canSubmit || isWorking))
                     .disabled(!canSubmit)
+                    .accessibilityIdentifier("changePassword.submit")
                 }
             }
+            .loginShake(trigger: shakeTrigger)
+            .padding(embedded ? 24 : 0)
+            .background {
+                if embedded {
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .fill(RCColor.bgWindow)
+                }
+            }
+            .frame(maxWidth: 460)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 24)
+            .frame(maxWidth: .infinity)
+            .animation(.snappy(duration: 0.22), value: uiError)
+            .animation(.snappy(duration: 0.22), value: reusesCurrent)
+            .animation(.snappy(duration: 0.22), value: mismatch)
         }
+        .background((embedded ? RCColor.bgPage : RCColor.bgWindow).ignoresSafeArea())
         .navigationTitle("修改密码")
         .disabled(isWorking).interactiveDismissDisabled(isWorking)
         .scrollDismissesKeyboard(.interactively)
@@ -80,7 +143,7 @@ struct ChangePasswordSheet: View {
     }
 
     private var canSubmit: Bool {
-        !isWorking && !current.isEmpty && new.count >= 8 && new == confirm
+        !isWorking && !current.isEmpty && new.count >= 8 && new == confirm && !reusesCurrent
     }
 
     private func submit() {
@@ -91,17 +154,21 @@ struct ChangePasswordSheet: View {
         Task {
             do {
                 try await auth.changePassword(current: current, new: new)
-                if embeddedInSplit {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                if embedded {
                     current = ""
                     new = ""
                     confirm = ""
                     ToastCenter.shared.show("密码已更新")
                 } else {
+                    ToastCenter.shared.show("密码已更新")
                     dismiss()
                 }
             } catch {
                 uiError = (error as? AuthService.AuthError)?.uiError
                     ?? RCUiErrorCodec.fromError(error)
+                shakeTrigger += 1
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
             }
             isWorking = false
         }
@@ -110,17 +177,24 @@ struct ChangePasswordSheet: View {
 
 /// 多服务器管理弹层:支持查看当前服务器、添加/编辑/删除多台服务器、连通性测试及一键切换。
 struct ServerConfigSheet: View {
-    var embeddedInSplit = false
+    var embedded = false
     @Environment(\.dismiss) private var dismiss
     @State private var editingServer: EditingItem?
     @State private var pendingSwitch: AuthService.SavedServer?
-    @State private var probeStatus: String?
-    @State private var isProbing = false
+    @State private var probe: ProbeState = .idle
+    @State private var probeRequest = 0
     private var auth: AuthService { .shared }
 
     private struct EditingItem: Identifiable {
         let id = UUID()
         var existing: AuthService.SavedServer?
+    }
+
+    private enum ProbeState: Equatable {
+        case idle
+        case checking
+        case reachable(latency: Int)
+        case failed(String)
     }
 
     /// 保证当前正在使用的服务器也出现在列表顶部,便于管理与编辑。
@@ -133,7 +207,7 @@ struct ServerConfigSheet: View {
     }
 
     var body: some View {
-        if embeddedInSplit {
+        if embedded {
             serverListContent
         } else {
             NavigationStack {
@@ -155,13 +229,19 @@ struct ServerConfigSheet: View {
                 NavigationLink {
                     ProxySettingsView()
                 } label: {
-                    LabeledContent("出站网络代理", value: ProxyConfigStore.shared.config.summaryText)
+                    RCSettingsLabel(
+                        icon: .portMap,
+                        tint: RCTint.orange,
+                        title: "出站网络代理",
+                        value: ProxyConfigStore.shared.config.summaryText
+                    )
                 }
                 .accessibilityIdentifier("server.proxySettings")
             } header: {
                 Text("网络环境")
             }
         }
+        .rcGroupedPage()
         .navigationTitle("服务器管理")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -190,38 +270,57 @@ struct ServerConfigSheet: View {
                     auth.switchToServer(target)
                     pendingSwitch = nil
                     ToastCenter.shared.show("已切换至 \(target.displayName)")
-                    if !embeddedInSplit { dismiss() }
+                    if !embedded { dismiss() }
                 }
             }
             Button("取消", role: .cancel) { pendingSwitch = nil }
         } message: {
             Text("切换到其他服务器将退出当前账号，需要重新登录。")
         }
+        .task(id: auth.serverTarget) {
+            guard !AuthService.uiTestingMock else { return }
+            probeCurrent()
+        }
     }
 
     private var currentServerSection: some View {
         Section {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 12) {
-                    RabbitIcon(.server, size: 22)
-                        .foregroundStyle(RCColor.accent)
-                        .frame(width: 40, height: 40)
-                        .background(RCColor.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-                    VStack(alignment: .leading, spacing: 3) {
+                    RCIconTile(icon: .server, tint: RCTint.green, size: 46, filled: true)
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            Text(currentEntry.displayName).font(.headline)
-                            Text(auth.serverTarget.useHTTPS ? "HTTPS" : "HTTP")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(auth.serverTarget.useHTTPS ? Color.green.opacity(0.15) : Color.orange.opacity(0.15),
-                                            in: Capsule())
-                                .foregroundStyle(auth.serverTarget.useHTTPS ? Color.green : Color.orange)
+                            Text(auth.currentServerName)
+                                .font(.headline)
+                                .foregroundStyle(RCColor.textPrimary)
+                                .lineLimit(1)
+                            RCStatusChip(
+                                text: auth.serverTarget.useHTTPS ? "HTTPS" : "HTTP",
+                                tone: auth.serverTarget.useHTTPS ? .positive : .warning,
+                                showsDot: false
+                            )
                         }
-                        Text("\(auth.serverTarget.host):\(auth.serverTarget.effectiveAPIPort)")
+                        Text(verbatim: "\(auth.serverTarget.host):\(auth.serverTarget.effectiveAPIPort)")
                             .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(RCColor.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
+                }
+
+                HStack(spacing: 8) {
+                    probeChip
+                    Spacer(minLength: 4)
+                    Text(verbatim: "信令 :\(auth.serverTarget.effectiveSignalPort) · 中继 :\(auth.serverTarget.effectiveRelayPort)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(RCColor.textSecondary)
+                        .lineLimit(1)
+                }
+
+                if case .failed(let message) = probe {
+                    RCFormHint(text: message, tone: .negative)
+                        .padding(.horizontal, -4)
                 }
 
                 HStack(spacing: 10) {
@@ -229,38 +328,57 @@ struct ServerConfigSheet: View {
                         probeCurrent()
                     } label: {
                         HStack(spacing: 6) {
-                            if isProbing { ProgressView().controlSize(.small) }
-                            Text(isProbing ? "测试中…" : "测试连接")
+                            if probe == .checking {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                RabbitIcon(.restart, size: 14)
+                            }
+                            Text(probe == .checking ? "检测中…" : "测试连接")
                         }
-                        .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                        .background(RCColor.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .background(RCColor.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .foregroundStyle(RCColor.accent)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(isProbing)
+                    .disabled(probe == .checking)
+                    .accessibilityIdentifier("server.testCurrent")
 
                     Button {
                         editingServer = EditingItem(existing: currentEntry)
                     } label: {
-                        Text("编辑")
-                            .font(.subheadline.weight(.medium))
-                            .frame(maxWidth: .infinity, minHeight: 36)
-                            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                            .foregroundStyle(.primary)
+                        HStack(spacing: 6) {
+                            RabbitIcon(.pencil, size: 14)
+                            Text("编辑")
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .background(LoginPalette.fieldFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(RCColor.textPrimary)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                }
-
-                if let probeStatus {
-                    Text(probeStatus)
-                        .font(.caption)
-                        .foregroundStyle(probeStatus.hasPrefix("连接成功") ? Color.green : Color.red)
+                    .accessibilityIdentifier("server.editCurrent")
                 }
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, 6)
         } header: {
             Text("当前服务器")
+        }
+    }
+
+    @ViewBuilder
+    private var probeChip: some View {
+        switch probe {
+        case .idle:
+            RCStatusChip(text: "尚未检测连接", tone: .neutral)
+        case .checking:
+            RCStatusChip(text: "正在检测连接…", tone: .accent, pulsing: true)
+        case .reachable(let latency):
+            RCStatusChip(text: "连接正常 · \(latency) ms", tone: .positive)
+        case .failed:
+            RCStatusChip(text: "暂时无法连接", tone: .negative)
         }
     }
 
@@ -278,40 +396,40 @@ struct ServerConfigSheet: View {
 
     private func serverRow(_ server: AuthService.SavedServer) -> some View {
         let isCurrent = server.target == auth.serverTarget
-        return HStack(spacing: 12) {
+        return HStack(spacing: 10) {
             Button {
                 selectServer(server)
             } label: {
-                HStack(spacing: 10) {
-                    RabbitIcon(isCurrent ? .checkmark : .server, size: 20)
-                        .foregroundStyle(isCurrent ? RCColor.accent : .secondary)
+                HStack(spacing: 12) {
+                    RCIconTile(icon: isCurrent ? .checkmark : .server, tint: isCurrent ? RCTint.green : RCTint.slate)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(server.displayName)
                                 .font(.body.weight(isCurrent ? .semibold : .regular))
-                                .foregroundStyle(.primary)
-                            if server.target.useHTTPS {
-                                Text("HTTPS")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                .foregroundStyle(RCColor.textPrimary)
+                                .lineLimit(1)
+                            if isCurrent {
+                                Text("当前")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(RCColor.online)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(RCColor.online.opacity(0.14), in: Capsule())
                             }
                         }
-                        Text("\(server.target.host):\(server.target.effectiveAPIPort)")
+                        Text(verbatim: "\(server.target.host):\(server.target.effectiveAPIPort) · \(server.target.useHTTPS ? "HTTPS" : "HTTP")")
                             .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(RCColor.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                         if let email = server.email, !email.isEmpty {
                             Text("最近账号：\(email)")
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(RCColor.textSecondary)
                                 .lineLimit(1)
                         }
                     }
-                    Spacer()
-                    if isCurrent {
-                        Text("当前")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(RCColor.accent)
-                    }
+                    Spacer(minLength: 4)
                 }
                 .contentShape(Rectangle())
             }
@@ -320,11 +438,12 @@ struct ServerConfigSheet: View {
             Button {
                 editingServer = EditingItem(existing: server)
             } label: {
-                RabbitIcon(.pencil, size: 16)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 32, height: 32)
+                RabbitIcon(.pencil, size: 15)
+                    .foregroundStyle(RCColor.textSecondary)
+                    .frame(width: 34, height: 34)
+                    .background(LoginPalette.fieldFill, in: Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .accessibilityLabel("编辑 \(server.displayName)")
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -349,24 +468,26 @@ struct ServerConfigSheet: View {
             pendingSwitch = server
         } else {
             auth.switchToServer(server)
-            probeStatus = nil
+            probe = .idle
             ToastCenter.shared.show("已切换至 \(server.displayName)")
             dismiss()
         }
     }
 
     private func probeCurrent() {
-        isProbing = true
-        probeStatus = nil
+        probeRequest += 1
+        let request = probeRequest
+        probe = .checking
         let target = auth.serverTarget
         Task {
-            switch await auth.probeServer(target) {
-            case .success(let result):
-                probeStatus = "连接成功 · \(result.latency) ms"
+            let result = await auth.probeServer(target)
+            guard request == probeRequest else { return }
+            switch result {
+            case .success(let probed):
+                probe = .reachable(latency: probed.latency)
             case .failure(let error):
-                probeStatus = error.localizedDescription
+                probe = .failed(error.localizedDescription)
             }
-            isProbing = false
         }
     }
 }
@@ -381,9 +502,14 @@ private struct ServerEditorSheet: View {
     @State private var signalPort: String
     @State private var relayPort: String
     @State private var switchImmediately: Bool
-    @State private var probeStatus: String?
+    @State private var probeStatus: ProbeOutcome?
     @State private var isProbing = false
     private var auth: AuthService { .shared }
+
+    private struct ProbeOutcome: Equatable {
+        var success: Bool
+        var message: String
+    }
 
     init(existing: AuthService.SavedServer?) {
         self.existing = existing
@@ -413,29 +539,70 @@ private struct ServerEditorSheet: View {
         return nil
     }
     private var valid: Bool { validation == nil }
+    private var showsValidation: Bool {
+        !draft.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || port.isEmpty || signalPort.isEmpty || relayPort.isEmpty
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("备注名称（选填，如 公司 / 家里）", text: $name)
                     TextField("服务器主机名或 IP", text: $draft.host)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    LabeledContent("API 端口") {
-                        TextField("21118", text: $port).keyboardType(.numberPad).multilineTextAlignment(.trailing)
+                    TextField("备注名称（选填，如 公司 / 家里）", text: $name)
+                } header: {
+                    Text("服务器信息")
+                } footer: {
+                    if showsValidation, let validation {
+                        RCFormHint(text: validation, tone: .negative)
+                            .padding(.horizontal, -4)
+                    } else {
+                        Text(existing == nil
+                            ? "填写自托管 RabbitControl 服务器的地址，可先测试连接再保存。"
+                            : "修改地址或 API 端口后，已固定的证书指纹会被清除并在下次连接时重新信任。")
                     }
-                    LabeledContent("信令端口") {
-                        TextField("21116", text: $signalPort).keyboardType(.numberPad).multilineTextAlignment(.trailing)
-                            .accessibilityIdentifier("server.editor.signalPort")
+                }
+
+                Section {
+                    Button {
+                        probe()
+                    } label: {
+                        HStack(spacing: 12) {
+                            RCIconTile(icon: .restart, tint: RCColor.accent)
+                            Text(isProbing ? "正在测试连接…" : "测试连接")
+                                .foregroundStyle(valid ? RCColor.accent : RCColor.textDisabled)
+                            Spacer()
+                            if isProbing { ProgressView() }
+                        }
                     }
-                    LabeledContent("中继端口") {
-                        TextField("21117", text: $relayPort).keyboardType(.numberPad).multilineTextAlignment(.trailing)
-                            .accessibilityIdentifier("server.editor.relayPort")
+                    .disabled(!valid || isProbing)
+                    .accessibilityIdentifier("server.editor.testConnection")
+                    if let probeStatus {
+                        HStack(alignment: .top, spacing: 8) {
+                            RabbitIcon(probeStatus.success ? .checkmark : .warning, size: 14)
+                                .padding(.top, 1)
+                            Text(probeStatus.message)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(probeStatus.success ? RCColor.online : RCColor.danger)
                     }
-                    Toggle("使用 HTTPS", isOn: $draft.useHTTPS)
-                } header: { Text("服务器信息") } footer: {
-                    Text(validation ?? "主机和端口分开填写。测试连接不会保存修改。")
-                        .foregroundStyle(validation == nil ? Color.secondary : Color.red)
+                }
+
+                Section {
+                    Toggle(isOn: $draft.useHTTPS) {
+                        RCSettingsLabel(
+                            title: "使用 HTTPS",
+                            subtitle: draft.useHTTPS ? "首次连接将固定服务器证书指纹" : "明文传输，仅建议在可信局域网使用"
+                        )
+                    }
+                    portRow("API 端口", text: $port, prompt: "21118", id: "server.editor.apiPort")
+                    portRow("信令端口", text: $signalPort, prompt: "21116", id: "server.editor.signalPort")
+                    portRow("中继端口", text: $relayPort, prompt: "21117", id: "server.editor.relayPort")
+                } header: {
+                    Text("传输与端口")
+                } footer: {
+                    Text("默认端口适用于标准部署；主机与端口分开填写，测试连接不会保存修改。")
                 }
 
                 if draft.caCertPem != nil || draft.caFingerprintSha256 != nil {
@@ -467,29 +634,12 @@ private struct ServerEditorSheet: View {
                         Toggle("保存后设为当前服务器", isOn: $switchImmediately)
                     }
                 }
-
-                Section {
-                    Button {
-                        probe()
-                    } label: {
-                        HStack {
-                            Text("测试连接")
-                            Spacer()
-                            if isProbing { ProgressView() }
-                        }
-                    }
-                    .disabled(!valid || isProbing)
-                    .accessibilityIdentifier("server.editor.testConnection")
-                    if let probeStatus {
-                        Text(probeStatus)
-                            .font(.footnote)
-                            .foregroundStyle(probeStatus.hasPrefix("连接成功") ? Color.green : Color.red)
-                    }
-                }
             }
+            .rcGroupedPage()
             .navigationTitle(existing == nil ? "添加服务器" : "编辑服务器")
             .navigationBarTitleDisplayMode(.inline)
             .scrollDismissesKeyboard(.interactively)
+            .animation(.snappy(duration: 0.22), value: probeStatus)
             .onChange(of: draft.useHTTPS) { probeStatus = nil }
             .onChange(of: draft.host) { probeStatus = nil; draft.caCertPem = nil; draft.caFingerprintSha256 = nil }
             .onChange(of: port) { draft.apiPort = UInt16(port); draft.caCertPem = nil; draft.caFingerprintSha256 = nil; probeStatus = nil }
@@ -520,6 +670,16 @@ private struct ServerEditorSheet: View {
         }
     }
 
+    private func portRow(_ title: String, text: Binding<String>, prompt: String, id: String) -> some View {
+        LabeledContent(title) {
+            TextField(prompt, text: text)
+                .keyboardType(.numberPad)
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .accessibilityIdentifier(id)
+        }
+    }
+
     private func probe() {
         isProbing = true
         probeStatus = nil
@@ -536,9 +696,9 @@ private struct ServerEditorSheet: View {
                 updated.relayPort = target.relayPort
                 draft = updated
                 let regTag = auth.isRegistrationAllowed(for: updated) ? "" : " · 已关闭注册"
-                probeStatus = "连接成功 · \(result.latency) ms\(regTag)"
+                probeStatus = ProbeOutcome(success: true, message: "连接成功 · \(result.latency) ms\(regTag)")
             case .failure(let error):
-                probeStatus = error.localizedDescription
+                probeStatus = ProbeOutcome(success: false, message: error.localizedDescription)
             }
             isProbing = false
         }

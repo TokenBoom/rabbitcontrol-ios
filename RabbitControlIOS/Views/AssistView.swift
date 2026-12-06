@@ -87,6 +87,7 @@ struct AssistView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.dynamicTypeSize) private var typeSize
     @FocusState private var focus: Field?
+    @Namespace private var modeNamespace
 
     @State private var input = ""
     @State private var password = ""
@@ -115,8 +116,8 @@ struct AssistView: View {
     private var runtime: RuntimeService { .shared }
     private var landscape: Bool { verticalSizeClass == .compact && !typeSize.isAccessibilitySize }
     private var isRegularPad: Bool { horizontalSizeClass == .regular && verticalSizeClass == .regular }
-    private var isPadTwoColumn: Bool {
-        isRegularPad && RCLayout.prefersTwoColumnAssist(
+    private var usesTwoColumns: Bool {
+        RCLayout.prefersTwoColumnAssist(
             verticalSizeClass: verticalSizeClass,
             containerWidth: containerWidth,
             isAccessibilityType: typeSize.isAccessibilitySize
@@ -223,13 +224,12 @@ struct AssistView: View {
     }
 
     private var scrollableAssistContent: some View {
-        let topPad: CGFloat = isRegularPad ? 20 : (embeddedInTab ? (landscape ? 10 : 12) : 8)
-        let bottomPad: CGFloat = isRegularPad ? 32 : (embeddedInTab ? (landscape ? 76 : 110) : 32)
+        let topPad: CGFloat = isRegularPad ? 20 : (landscape ? 10 : 8)
         return ScrollView {
             adaptiveLayoutContent
                 .padding(.horizontal, isRegularPad ? 24 : 16)
                 .padding(.top, topPad)
-                .padding(.bottom, bottomPad)
+                .padding(.bottom, 28)
                 .frame(maxWidth: .infinity)
                 .background {
                     Color.clear
@@ -262,288 +262,168 @@ struct AssistView: View {
 
     @ViewBuilder
     private var adaptiveLayoutContent: some View {
-        if isPadTwoColumn {
-            VStack(alignment: .leading, spacing: 20) {
+        if usesTwoColumns {
+            VStack(alignment: .leading, spacing: landscape ? 14 : 20) {
                 headerRow
                 HStack(alignment: .top, spacing: 20) {
                     connectionConsoleCard
                         .frame(maxWidth: 460)
-                    historyAndGuidePanel
-                        .frame(maxWidth: 420)
+                    VStack(alignment: .leading, spacing: 20) {
+                        historySection
+                        guideSection
+                    }
+                    .frame(maxWidth: 420)
                 }
             }
             .frame(maxWidth: 900)
-        } else if isRegularPad {
-            VStack(alignment: .leading, spacing: 18) {
+        } else {
+            VStack(alignment: .leading, spacing: 22) {
                 headerRow
                 connectionConsoleCard
-                historyAndGuidePanel
+                historySection
+                guideSection
             }
             .frame(maxWidth: 540)
-        } else if landscape {
-            HStack(alignment: .top, spacing: 24) {
-                VStack(alignment: .leading, spacing: 14) {
-                    headerRow
-                    connectionGuideStrip
-                }
-                .frame(maxWidth: 270, alignment: .leading)
-
-                connectionConsoleCard
-                    .frame(maxWidth: 440)
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 16) {
-                headerRow
-                connectionConsoleCard
-                if focus == nil {
-                    connectionGuideStrip
-                        .transition(.opacity)
-                }
-            }
-            .frame(maxWidth: 480)
         }
     }
 
     // MARK: - 顶部栏
 
     private var headerRow: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Text("远程协助")
-                .font(landscape ? .title.bold() : .largeTitle.bold())
-                .foregroundStyle(RCColor.textPrimary)
-                .accessibilityAddTraits(.isHeader)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 12) {
+                Text("远程协助")
+                    .font(landscape ? .title.bold() : .largeTitle.bold())
+                    .foregroundStyle(RCColor.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
 
-            Spacer(minLength: 8)
+                Spacer(minLength: 8)
 
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(runtime.signalRunning ? RCColor.online : RCColor.warning)
-                    .frame(width: 8, height: 8)
-                Text(runtime.signalRunning ? "信令在线" : "未连信令")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(RCColor.textSecondary)
+                RCStatusChip(
+                    text: runtime.signalStatus.text,
+                    tone: runtime.signalStatus.tone,
+                    pulsing: runtime.signalStatus.tone == .warning
+                )
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5.5)
-            .background(RCColor.bgWindow, in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(RCColor.popoverStroke, lineWidth: 0.5)
-            }
-            .accessibilityElement(children: .combine)
+            Text("输入伙伴的设备 ID 或主机地址，发起远程控制或屏幕查看")
+                .font(.subheadline)
+                .foregroundStyle(RCColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     // MARK: - 一体化连接控制台
 
     private var connectionConsoleCard: some View {
-        VStack(alignment: .leading, spacing: landscape ? 14 : 16) {
-            targetSection
+        VStack(alignment: .leading, spacing: landscape ? 12 : 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                targetField
+                targetFeedbackView
+                    .padding(.horizontal, 2)
+            }
 
-            RCColor.divider.frame(height: 0.5)
+            modeSelector
 
-            modeSection
-
-            passwordSection
+            passwordField
 
             connectButton
+                .padding(.top, 2)
 
             if canConnect, mode == .control, let parsed {
-                HStack(spacing: 8) {
-                    quickAssistToolButton("文件传输", icon: .fileTransfer, id: "assist.tool.files") {
-                        focus = nil
-                        standaloneToolTarget = StandaloneAssistTool(target: parsed, tool: .files)
-                    }
-                    quickAssistToolButton("远程终端", icon: .terminal, id: "assist.tool.terminal") {
-                        focus = nil
-                        standaloneToolTarget = StandaloneAssistTool(target: parsed, tool: .terminal)
-                    }
-                    quickAssistToolButton("端口映射", icon: .portMap, id: "assist.tool.portmap") {
-                        focus = nil
-                        standaloneToolTarget = StandaloneAssistTool(target: parsed, tool: .portMapping)
-                    }
-                }
-                .transition(.opacity)
+                quickTools(for: parsed)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .padding(landscape ? 16 : 18)
-        .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .strokeBorder(RCColor.popoverStroke, lineWidth: 1)
         }
-        .shadow(color: .black.opacity(0.04), radius: 12, y: 4)
-        .keyframeAnimator(initialValue: CGFloat.zero, trigger: errorShakeTrigger) { content, offset in
-            content.offset(x: offset)
-        } keyframes: { _ in
-            CubicKeyframe(-7, duration: 0.05)
-            CubicKeyframe(6, duration: 0.05)
-            CubicKeyframe(-4, duration: 0.05)
-            CubicKeyframe(3, duration: 0.05)
-            CubicKeyframe(0, duration: 0.06)
-        }
+        .shadow(color: .black.opacity(0.05), radius: 16, y: 6)
+        .loginShake(trigger: errorShakeTrigger)
+        .animation(.snappy(duration: 0.24), value: canConnect)
+        .animation(.snappy(duration: 0.24), value: mode)
+        .animation(.easeOut(duration: 0.16), value: activeErrorMessage)
     }
 
-    private var targetSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("连接目标")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(RCColor.textPrimary)
-
-                Spacer()
-
-                targetBadgePill
-            }
-
-            HStack(spacing: 10) {
-                RabbitIcon(targetLeadingIcon, size: 19)
-                    .foregroundStyle(targetIconColor)
-
-                TextField("九位设备 ID 或 IP:端口", text: $input)
-                    .keyboardType(.numbersAndPunctuation)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .focused($focus, equals: .target)
-                    .submitLabel(.go)
-                    .onSubmit(handleTargetSubmit)
-                    .font(.body.monospacedDigit())
-                    .accessibilityIdentifier("assist.partnerID")
-
-                if input.isEmpty {
-                    PasteButton(payloadType: String.self) { items in
-                        guard let raw = items.first else { return }
-                        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let compact = clean.replacingOccurrences(of: " ", with: "")
-                        input = (compact.count == 9 && compact.allSatisfy(\.isNumber)) ? Self.display(compact) : clean
-                        targetTouched = true
-                    }
-                    .labelStyle(.titleOnly)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.small)
-                    .tint(RCColor.accent)
-                } else {
-                    Button {
-                        input = ""
-                        targetTouched = false
-                    } label: {
-                        RabbitIcon(.close, size: 12)
-                            .foregroundStyle(RCColor.textSecondary)
-                            .frame(width: 26, height: 26)
-                            .background(Color.secondary.opacity(0.14), in: Circle())
-                            .frame(width: 34, height: 34)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清除连接目标")
+    private var targetField: some View {
+        LoginFieldShell(
+            icon: targetLeadingIcon,
+            label: "连接目标",
+            isFocused: isTargetFocused,
+            isRaised: isTargetFocused || !input.isEmpty,
+            tone: activeErrorMessage != nil ? .error : (canConnect ? .valid : .normal),
+            onTap: { focus = .target }
+        ) {
+            TextField("", text: $input, prompt: isTargetFocused ? Text(verbatim: "九位设备 ID 或 IP:端口") : nil)
+                .keyboardType(.numbersAndPunctuation)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .focused($focus, equals: .target)
+                .submitLabel(.go)
+                .onSubmit(handleTargetSubmit)
+                .font(.body.monospacedDigit())
+                .accessibilityLabel("连接目标")
+                .accessibilityIdentifier("assist.partnerID")
+        } accessory: {
+            if input.isEmpty {
+                PasteButton(payloadType: String.self) { items in
+                    guard let raw = items.first else { return }
+                    let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let compact = clean.replacingOccurrences(of: " ", with: "")
+                    input = (compact.count == 9 && compact.allSatisfy(\.isNumber)) ? Self.display(compact) : clean
+                    targetTouched = true
+                }
+                .labelStyle(.titleOnly)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+                .tint(RCColor.accent)
+            } else {
+                LoginClearButton(label: "清除连接目标") {
+                    input = ""
+                    targetTouched = false
+                    focus = .target
                 }
             }
-            .padding(.leading, 12)
-            .padding(.trailing, input.isEmpty ? 10 : 6)
-            .frame(minHeight: landscape ? 46 : 50)
-            .background(RCColor.bgPage, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(targetBorderColor, lineWidth: isTargetFocused || activeErrorMessage != nil ? 1.5 : 0.5)
-            }
-
-            targetFeedbackView
-        }
-    }
-
-    @ViewBuilder
-    private var targetBadgePill: some View {
-        if case .account = parsed {
-            let isOwnAccount = matchedAccountDevice != nil
-            Text(isOwnAccount ? "账号设备" : "伙伴设备")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(RCColor.accent)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2.5)
-                .background(RCColor.accent.opacity(0.12), in: Capsule())
-        } else if case .direct = parsed {
-            Text("IP 直连")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(RCColor.accent)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2.5)
-                .background(RCColor.accent.opacity(0.12), in: Capsule())
-        } else if let count = digitOnlyCount, count < 9 {
-            Text("\(count) / 9 位")
-                .font(.caption2.monospacedDigit().weight(.medium))
-                .foregroundStyle(RCColor.textSecondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(RCColor.bgPage, in: Capsule())
-        } else {
-            Text("设备码 / IP:端口")
-                .font(.caption)
-                .foregroundStyle(RCColor.textSecondary)
         }
     }
 
     @ViewBuilder
     private var targetFeedbackView: some View {
         if let error = activeErrorMessage {
-            HStack(alignment: .top, spacing: 6) {
-                RabbitIcon(.warning, size: 14)
-                    .foregroundStyle(RCColor.danger)
-                    .padding(.top, 1)
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(RCColor.danger)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .transition(.opacity)
+            RCFormHint(text: error, tone: .negative)
+                .padding(.horizontal, -4)
         } else if let accountDevice = matchedAccountDevice {
             HStack(spacing: 8) {
+                feedbackBadge("账号设备", tint: RCColor.online)
                 Circle()
                     .fill(RCColor.online)
-                    .frame(width: 7, height: 7)
+                    .frame(width: 6, height: 6)
                 Text(accountDevice.displayName)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(RCColor.textPrimary)
                     .lineLimit(1)
-                Text("· \(Self.display(accountDevice.deviceID.replacingOccurrences(of: " ", with: "")))")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(RCColor.textSecondary)
-                    .lineLimit(1)
                 Spacer(minLength: 4)
-                if matchedDeviceIsLAN {
-                    Text("LAN 加速")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(RCColor.online)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(RCColor.online.opacity(0.14), in: Capsule())
-                } else {
-                    Text("在线可连")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(RCColor.online)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(RCColor.online.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(RCColor.online.opacity(0.22), lineWidth: 0.5)
+                Text(matchedDeviceIsLAN ? "LAN 加速" : "在线可连")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(RCColor.online)
             }
             .transition(.opacity)
         } else if case .account(let id) = parsed {
-            HStack(spacing: 6) {
-                RabbitIcon(.remoteAssist, size: 13)
-                    .foregroundStyle(RCColor.accent)
-                Text("伙伴 ID \(Self.display(id)) · 经信令发起协助（需验证码或对方同意）")
+            HStack(spacing: 8) {
+                feedbackBadge("伙伴设备", tint: RCColor.accent)
+                Text("\(Self.display(id)) · 经信令发起协助，需对方验证码或同意")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(RCColor.textSecondary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 Spacer(minLength: 0)
             }
             .transition(.opacity)
         } else if case .direct(let addr) = parsed {
-            HStack(spacing: 6) {
-                RabbitIcon(.checkmark, size: 13)
-                    .foregroundStyle(RCColor.online)
+            HStack(spacing: 8) {
+                feedbackBadge("IP 直连", tint: RCColor.accent)
                 Text("直连地址已就绪 · \(addr)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(RCColor.textSecondary)
@@ -564,18 +444,36 @@ struct AssistView: View {
                     Text("补全 :9901")
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(RCColor.accent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
                         .background(RCColor.accent.opacity(0.12), in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
             .transition(.opacity)
+        } else if let count = digitOnlyCount, count < 9 {
+            HStack(spacing: 8) {
+                feedbackBadge("\(count) / 9 位", tint: RCColor.textSecondary)
+                Text("继续输入九位设备 ID")
+                    .font(.caption)
+                    .foregroundStyle(RCColor.textSecondary)
+                Spacer(minLength: 0)
+            }
         } else {
             Text("示例：604 928 235 或 192.168.1.10:9901")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(RCColor.textSecondary)
         }
+    }
+
+    private func feedbackBadge(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.caption2.monospacedDigit().weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(tint.opacity(0.12), in: Capsule())
+            .fixedSize()
     }
 
     private var targetLeadingIcon: RabbitIcon.Name {
@@ -588,108 +486,72 @@ struct AssistView: View {
         return .computer
     }
 
-    private var targetIconColor: Color {
-        if activeErrorMessage != nil { return RCColor.danger }
-        if canConnect || isTargetFocused { return RCColor.accent }
-        return RCColor.textSecondary
-    }
-
-    private var targetBorderColor: Color {
-        if activeErrorMessage != nil { return RCColor.danger.opacity(0.75) }
-        if isTargetFocused { return RCColor.accent }
-        if canConnect { return RCColor.accent.opacity(0.35) }
-        return RCColor.stroke.opacity(0.35)
-    }
-
     // MARK: - 会话模式与连接密码
 
-    private var modeSection: some View {
+    private var modeSelector: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("会话模式")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(RCColor.textPrimary)
-
-            HStack(spacing: 6) {
-                modeOptionButton(
-                    .control,
-                    title: "远程控制",
-                    subtitle: "键鼠操控与工具",
-                    icon: .cursor,
-                    id: "assist.mode.control"
-                )
-                modeOptionButton(
-                    .watch,
-                    title: "仅查看",
-                    subtitle: "只读观看不操作",
-                    icon: .eye,
-                    id: "assist.mode.watch"
-                )
+            HStack(spacing: 4) {
+                modeSegment(.control, title: "远程控制", icon: .cursor, id: "assist.mode.control")
+                modeSegment(.watch, title: "仅查看", icon: .eye, id: "assist.mode.watch")
             }
             .padding(4)
-            .background(RCColor.bgPage, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(LoginPalette.fieldFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(LoginPalette.fieldStroke, lineWidth: 1)
+            }
+
+            Text(mode == .watch ? "只读观看远端屏幕，不会发送任何键鼠操作" : "完整键鼠操控，可同时使用文件传输、终端与端口映射")
+                .font(.caption)
+                .foregroundStyle(RCColor.textSecondary)
+                .contentTransition(.opacity)
+                .padding(.horizontal, 2)
         }
     }
 
-    private func modeOptionButton(_ option: DeviceDetailView.SessionMode, title: String, subtitle: String,
-                                  icon: RabbitIcon.Name, id: String) -> some View {
+    private func modeSegment(_ option: DeviceDetailView.SessionMode, title: String,
+                             icon: RabbitIcon.Name, id: String) -> some View {
         let selected = mode == option
         return Button {
             guard mode != option else { return }
             UISelectionFeedbackGenerator().selectionChanged()
-            withAnimation(.snappy(duration: 0.2)) {
+            withAnimation(.snappy(duration: 0.25)) {
                 mode = option
             }
         } label: {
-            HStack(spacing: 8) {
-                RabbitIcon(icon, size: 17)
-                    .foregroundStyle(selected ? RCColor.accent : RCColor.textSecondary)
-                    .frame(width: 30, height: 30)
-                    .background(
-                        selected ? RCColor.accent.opacity(0.12) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    )
-
-                VStack(alignment: .leading, spacing: 1.5) {
-                    Text(title)
-                        .font(.subheadline.weight(selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? RCColor.textPrimary : RCColor.textSecondary)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(RCColor.textSecondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
+            HStack(spacing: 6) {
+                RabbitIcon(icon, size: 16)
+                Text(title)
+                    .font(.subheadline.weight(selected ? .semibold : .medium))
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity)
-            .background(
-                selected ? RCColor.bgWindow : Color.clear,
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-            )
-            .overlay {
+            .foregroundStyle(selected ? RCColor.accent : RCColor.textSecondary)
+            .frame(maxWidth: .infinity, minHeight: landscape ? 36 : 40)
+            .background {
                 if selected {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(RCColor.accent.opacity(0.28), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(LoginPalette.fieldFocusFill)
+                        .shadow(color: .black.opacity(0.08), radius: 4, y: 1)
+                        .matchedGeometryEffect(id: "assist.mode", in: modeNamespace)
                 }
             }
-            .shadow(color: .black.opacity(selected ? 0.04 : 0), radius: 4, y: 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(id)
     }
 
-    private var passwordSection: some View {
-        HStack(spacing: 10) {
-            RabbitIcon(.lock, size: 18)
-                .foregroundStyle(isPasswordFocused ? RCColor.accent : RCColor.textSecondary)
-
+    private var passwordField: some View {
+        LoginFieldShell(
+            icon: .lock,
+            label: "连接密码（选填）",
+            isFocused: isPasswordFocused,
+            isRaised: isPasswordFocused || !password.isEmpty,
+            onTap: focusPassword
+        ) {
             ZStack {
-                SecureField("远端连接密码（无密码留空）", text: $password)
+                SecureField("", text: $password, prompt: isPasswordFocused ? Text("对方未设置密码时留空") : nil)
                     .textContentType(.password)
                     .focused($focus, equals: .passwordSecure)
                     .submitLabel(.go)
@@ -697,9 +559,10 @@ struct AssistView: View {
                     .opacity(isPasswordVisible ? 0 : 1)
                     .allowsHitTesting(!isPasswordVisible)
                     .accessibilityHidden(isPasswordVisible)
+                    .accessibilityLabel("连接密码")
                     .accessibilityIdentifier("assist.password")
 
-                TextField("远端连接密码（无密码留空）", text: $password)
+                TextField("", text: $password, prompt: isPasswordFocused ? Text("对方未设置密码时留空") : nil)
                     .textContentType(.password)
                     .focused($focus, equals: .passwordPlain)
                     .textInputAutocapitalization(.never)
@@ -709,9 +572,10 @@ struct AssistView: View {
                     .opacity(isPasswordVisible ? 1 : 0)
                     .allowsHitTesting(isPasswordVisible)
                     .accessibilityHidden(!isPasswordVisible)
+                    .accessibilityLabel("连接密码")
                     .accessibilityIdentifier("assist.password")
             }
-
+        } accessory: {
             Button {
                 togglePasswordVisibility()
             } label: {
@@ -724,240 +588,235 @@ struct AssistView: View {
             .accessibilityLabel(isPasswordVisible ? "隐藏密码" : "显示密码")
             .accessibilityIdentifier("assist.togglePassword")
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 8)
-        .frame(minHeight: landscape ? 44 : 48)
-        .background(RCColor.bgPage, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(
-                    isPasswordFocused ? RCColor.accent : RCColor.stroke.opacity(0.35),
-                    lineWidth: isPasswordFocused ? 1.5 : 0.5
-                )
-        }
     }
 
     private var connectButton: some View {
         Button(action: connect) {
             HStack(spacing: 8) {
-                RabbitIcon(mode == .watch ? .eye : .cursor, size: 18)
+                RabbitIcon(mode == .watch ? .eye : .cursor, size: 17)
                 Text(mode == .watch ? "查看设备屏幕" : "开始远控")
-                    .font(.headline)
             }
-            .frame(maxWidth: .infinity, minHeight: landscape ? 46 : 50)
         }
-        .buttonStyle(RCAssistPrimaryButtonStyle(enabled: canConnect))
+        .buttonStyle(LoginPrimaryButtonStyle(enabled: canConnect, height: landscape ? 48 : 52))
         .disabled(!canConnect)
         .accessibilityIdentifier("assist.connect")
     }
 
-    // MARK: - iPad 右栏：收藏/最近连接历史与直连指南
-
-    private var orderedHistoryTargets: [String] {
-        let favs = history.favorites
-        let rest = history.recent.filter { !favs.contains($0) }
-        return favs + rest
-    }
-
-    private var historyAndGuidePanel: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("收藏与最近连接")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(RCColor.textPrimary)
-                    Spacer()
-                    if !orderedHistoryTargets.isEmpty {
-                        Text("\(orderedHistoryTargets.count)")
-                            .font(.caption2.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(RCColor.textSecondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(RCColor.bgPage, in: Capsule())
-                    }
+    private func quickTools(for parsed: AssistTarget) -> some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                RCColor.divider.frame(height: 0.5)
+                Text("或仅打开工具，无需桌面画面")
+                    .font(.caption)
+                    .foregroundStyle(RCColor.textSecondary)
+                    .fixedSize()
+                RCColor.divider.frame(height: 0.5)
+            }
+            HStack(spacing: 8) {
+                quickAssistToolButton("文件传输", icon: .fileTransfer, id: "assist.tool.files") {
+                    focus = nil
+                    standaloneToolTarget = StandaloneAssistTool(target: parsed, tool: .files)
                 }
-
-                if orderedHistoryTargets.isEmpty {
-                    VStack(spacing: 6) {
-                        RabbitIcon(.star, size: 24)
-                            .foregroundStyle(RCColor.textDisabled)
-                        Text("暂无最近连接记录")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(RCColor.textSecondary)
-                        Text("成功建立远控会话后会自动保存在此，点选即可一键回填目标。")
-                            .font(.caption2)
-                            .foregroundStyle(RCColor.textDisabled)
-                            .multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 18)
-                    .background(RCColor.bgPage, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                } else {
-                    VStack(spacing: 6) {
-                        ForEach(orderedHistoryTargets.prefix(8), id: \.self) { item in
-                            historyRow(item)
-                        }
-                    }
+                quickAssistToolButton("远程终端", icon: .terminal, id: "assist.tool.terminal") {
+                    focus = nil
+                    standaloneToolTarget = StandaloneAssistTool(target: parsed, tool: .terminal)
+                }
+                quickAssistToolButton("端口映射", icon: .portMap, id: "assist.tool.portmap") {
+                    focus = nil
+                    standaloneToolTarget = StandaloneAssistTool(target: parsed, tool: .portMapping)
                 }
             }
-            .padding(18)
-            .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(RCColor.popoverStroke, lineWidth: 1)
-            }
-            .shadow(color: .black.opacity(0.03), radius: 10, y: 3)
-
-            connectionGuideStrip
-        }
-    }
-
-    private func historyRow(_ rawTarget: String) -> some View {
-        let cleanDigits = rawTarget.replacingOccurrences(of: " ", with: "")
-        let isNineDigits = cleanDigits.count == 9 && cleanDigits.allSatisfy(\.isNumber)
-        let formattedDisplay = isNineDigits ? Self.display(cleanDigits) : rawTarget
-        let matched = isNineDigits
-            ? auth.devices.first(where: { $0.deviceID.replacingOccurrences(of: " ", with: "") == cleanDigits })
-            : nil
-        let isFav = history.isFavorite(rawTarget)
-        let isSelected = trimmedInput.replacingOccurrences(of: " ", with: "") == cleanDigits
-
-        return HStack(spacing: 10) {
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                input = formattedDisplay
-                targetTouched = true
-                focus = nil
-            } label: {
-                HStack(spacing: 10) {
-                    RabbitIcon(
-                        matched.map { Device.Kind(osString: $0.os).icon } ?? (isNineDigits ? .computer : .server),
-                        size: 17
-                    )
-                    .foregroundStyle(isSelected ? RCColor.accent : RCColor.textSecondary)
-                    .frame(width: 30, height: 30)
-                    .background(
-                        isSelected ? RCColor.accent.opacity(0.14) : RCColor.bgWindow,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    )
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(matched?.displayName ?? formattedDisplay)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(RCColor.textPrimary)
-                                .lineLimit(1)
-                            if let matched {
-                                Circle()
-                                    .fill(matched.online ? RCColor.online : RCColor.textDisabled)
-                                    .frame(width: 6, height: 6)
-                            }
-                        }
-
-                        HStack(spacing: 5) {
-                            if matched != nil {
-                                Text(formattedDisplay)
-                                    .font(.caption2.monospacedDigit())
-                            } else {
-                                Text(isNineDigits ? "九位设备码" : "IP 直连")
-                                    .font(.caption2)
-                            }
-                            if let recency = history.lastConnectedText(rawTarget) {
-                                Text("· \(recency)")
-                                    .font(.caption2)
-                            }
-                        }
-                        .foregroundStyle(RCColor.textSecondary)
-                        .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                UISelectionFeedbackGenerator().selectionChanged()
-                history.toggleFavorite(rawTarget)
-            } label: {
-                RabbitIcon(isFav ? .starFilled : .star, size: 15)
-                    .foregroundStyle(isFav ? RCColor.warning : RCColor.textDisabled)
-                    .frame(width: 28, height: 28)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isFav ? "取消收藏 \(formattedDisplay)" : "收藏 \(formattedDisplay)")
-
-            Button {
-                if isFav { history.toggleFavorite(rawTarget) }
-                history.removeRecent(rawTarget)
-            } label: {
-                RabbitIcon(.close, size: 11)
-                    .foregroundStyle(RCColor.textDisabled)
-                    .frame(width: 26, height: 26)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("移除记录 \(formattedDisplay)")
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(
-            isSelected ? RCColor.bgToolTile : RCColor.bgPage,
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(isSelected ? RCColor.accent.opacity(0.45) : RCColor.popoverStroke, lineWidth: isSelected ? 1 : 0.5)
-        }
-    }
-
-    // MARK: - 底部连接说明（去卡片化轻量提示）
-
-    private var connectionGuideStrip: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            guideRow(
-                icon: .computer,
-                title: "九位设备 ID",
-                detail: "连接当前账号下已开启远程协助的在线设备，同局域网自动启用 LAN 加速。"
-            )
-            guideRow(
-                icon: .server,
-                title: "IP:端口直连",
-                detail: "通过局域网或公网地址直接建立会话，不依赖账号信令状态。"
-            )
-        }
-        .padding(.horizontal, 4)
-        .padding(.top, 2)
-    }
-
-    private func guideRow(icon: RabbitIcon.Name, title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            RabbitIcon(icon, size: 14)
-                .foregroundStyle(RCColor.textSecondary)
-                .padding(.top, 2)
-            Text("\(Text(title).fontWeight(.medium).foregroundStyle(RCColor.textPrimary))  \(detail)")
-                .font(.caption)
-                .foregroundStyle(RCColor.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private func quickAssistToolButton(_ title: String, icon: RabbitIcon.Name, id: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 5) {
-                RabbitIcon(icon, size: 14)
+            VStack(spacing: 6) {
+                RabbitIcon(icon, size: 20)
                 Text(title)
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
             }
             .foregroundStyle(RCColor.accent)
-            .frame(maxWidth: .infinity, minHeight: 34)
-            .background(RCColor.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .frame(maxWidth: .infinity, minHeight: 60)
+            .background(RCColor.bgToolTile, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(RCColor.toolTileStroke, lineWidth: 1)
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(id)
     }
 
+    // MARK: - 收藏/最近连接与连接说明
+
+    private var historySection: some View {
+        let items = history.ordered
+        let limit = usesTwoColumns ? 6 : 4
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("收藏与最近连接")
+                    .font(.headline)
+                    .foregroundStyle(RCColor.textPrimary)
+                if !items.isEmpty {
+                    Text("\(items.count)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(RCColor.textSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(RCColor.bgWindow, in: Capsule())
+                }
+                Spacer(minLength: 8)
+                if !items.isEmpty {
+                    NavigationLink {
+                        ConnectionHistoryView(onSelect: applyHistoryTarget)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("全部")
+                            RabbitIcon(.chevronRight, size: 11)
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(RCColor.accent)
+                        .frame(minHeight: 32)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("assist.history.all")
+                }
+            }
+            .padding(.horizontal, 4)
+
+            if items.isEmpty {
+                HStack(spacing: 12) {
+                    RCIconTile(icon: .history, tint: RCTint.slate, size: 40)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("暂无连接记录")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(RCColor.textPrimary)
+                        Text("成功建立远程会话后会自动保存在这里，点选即可一键回填。")
+                            .font(.caption)
+                            .foregroundStyle(RCColor.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(16)
+                .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(RCColor.popoverStroke, lineWidth: 1)
+                }
+                .accessibilityElement(children: .combine)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(items.prefix(limit).enumerated()), id: \.element) { index, raw in
+                        if index > 0 {
+                            RCColor.divider
+                                .frame(height: 0.5)
+                                .padding(.leading, 62)
+                        }
+                        historyRow(raw)
+                    }
+                }
+                .padding(.vertical, 4)
+                .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(RCColor.popoverStroke, lineWidth: 1)
+                }
+            }
+        }
+    }
+
+    private func historyRow(_ raw: String) -> some View {
+        let item = AssistHistoryItem(raw: raw, devices: auth.devices)
+        let isSelected = trimmedInput.replacingOccurrences(of: " ", with: "") == raw.replacingOccurrences(of: " ", with: "")
+        let favorite = history.isFavorite(raw)
+        return AssistHistoryRow(
+            item: item,
+            recency: history.lastConnectedText(raw),
+            isFavorite: favorite,
+            isSelected: isSelected,
+            onSelect: { applyHistoryTarget(raw) },
+            onToggleFavorite: {
+                UISelectionFeedbackGenerator().selectionChanged()
+                withAnimation(.snappy(duration: 0.25)) { history.toggleFavorite(raw) }
+            }
+        )
+        .padding(.leading, 14)
+        .padding(.trailing, 6)
+        .padding(.vertical, 6)
+        .contextMenu {
+            Button {
+                history.toggleFavorite(raw)
+            } label: {
+                Label(favorite ? "取消收藏" : "收藏", rabbitIcon: favorite ? .star : .starFilled)
+            }
+            Button(role: .destructive) {
+                withAnimation(.snappy(duration: 0.25)) { history.remove(raw) }
+            } label: {
+                Label("删除记录", rabbitIcon: .trash)
+            }
+        }
+    }
+
+    private var guideSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("连接方式")
+                .font(.headline)
+                .foregroundStyle(RCColor.textPrimary)
+                .padding(.horizontal, 4)
+            VStack(spacing: 0) {
+                guideRow(
+                    icon: .computer,
+                    tint: RCTint.blue,
+                    title: "九位设备 ID",
+                    detail: "连接本账号或伙伴的在线设备，经信令建立会话，同一局域网自动启用 LAN 加速。"
+                )
+                RCColor.divider
+                    .frame(height: 0.5)
+                    .padding(.leading, 62)
+                guideRow(
+                    icon: .server,
+                    tint: RCTint.green,
+                    title: "IP:端口直连",
+                    detail: "通过局域网或公网地址直接建立会话，不依赖账号信令状态，默认端口 9901。"
+                )
+            }
+            .padding(.vertical, 4)
+            .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(RCColor.popoverStroke, lineWidth: 1)
+            }
+        }
+    }
+
+    private func guideRow(icon: RabbitIcon.Name, tint: Color, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            RCIconTile(icon: icon, tint: tint, size: 36)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(RCColor.textPrimary)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(RCColor.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .accessibilityElement(children: .combine)
+    }
+
     // MARK: - 动作与辅助
+
+    private func focusPassword() {
+        focus = isPasswordVisible ? .passwordPlain : .passwordSecure
+    }
 
     private func togglePasswordVisibility() {
         let wasPasswordFocused = isPasswordFocused
@@ -968,6 +827,13 @@ struct AssistView: View {
                 focus = nextField
             }
         }
+    }
+
+    private func applyHistoryTarget(_ raw: String) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        input = AssistHistoryItem(raw: raw, devices: auth.devices).formatted
+        targetTouched = true
+        focus = nil
     }
 
     private func handleTargetSubmit() {
@@ -1019,30 +885,3 @@ struct AssistView: View {
         return "\(String(chars[0..<3])) \(String(chars[3..<6])) \(String(chars[6..<9]))"
     }
 }
-
-private struct RCAssistPrimaryButtonStyle: ButtonStyle {
-    var enabled: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(enabled ? Color.white : RCColor.textSecondary.opacity(0.65))
-            .background(
-                backgroundColor(pressed: configuration.isPressed),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
-            .overlay {
-                if !enabled {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(RCColor.stroke.opacity(0.28), lineWidth: 0.5)
-                }
-            }
-            .scaleEffect(configuration.isPressed && enabled ? 0.985 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-
-    private func backgroundColor(pressed: Bool) -> Color {
-        guard enabled else { return RCColor.bgPage }
-        return pressed ? RCColor.accentPressed : RCColor.accent
-    }
-}
-

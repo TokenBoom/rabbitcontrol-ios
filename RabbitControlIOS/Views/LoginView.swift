@@ -1,150 +1,128 @@
 import SwiftUI
 import UIKit
 
-/// 登录与注册表单校验及密码强度评估。
-enum LoginValidation {
-    enum PasswordStrength: Equatable {
-        case empty
-        case tooShort(remaining: Int)
-        case fair
-        case good
-        case strong
-
-        var filledSegments: Int {
-            switch self {
-            case .empty: 0
-            case .tooShort: 1
-            case .fair: 2
-            case .good, .strong: 3
-            }
-        }
-
-        var hint: String {
-            switch self {
-            case .empty: "密码至少 8 位"
-            case .tooShort(let remaining): "还差 \(remaining) 位（至少 8 位）"
-            case .fair: "长度已达标 · 建议混合字母与数字"
-            case .good: "密码强度良好"
-            case .strong: "密码强度高"
-            }
-        }
-
-        var tint: Color {
-            switch self {
-            case .empty: RCColor.textDisabled
-            case .tooShort: RCColor.warning
-            case .fair: RCColor.accent
-            case .good, .strong: RCColor.online
-            }
-        }
-    }
-
-    static func isValidEmail(_ raw: String) -> Bool {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !text.contains(where: \.isWhitespace) else { return false }
-        let parts = text.split(separator: "@", omittingEmptySubsequences: false)
-        guard parts.count == 2 else { return false }
-        let local = parts[0]
-        let domain = parts[1]
-        guard !local.isEmpty, !domain.isEmpty,
-              !domain.hasPrefix("."), !domain.hasSuffix("."),
-              !domain.contains("..") else {
-            return false
-        }
-        return true
-    }
-
-    static func evaluatePassword(_ password: String) -> PasswordStrength {
-        guard !password.isEmpty else { return .empty }
-        if password.count < 8 {
-            return .tooShort(remaining: 8 - password.count)
-        }
-        var variety = 0
-        if password.contains(where: \.isLowercase) { variety += 1 }
-        if password.contains(where: \.isUppercase) { variety += 1 }
-        if password.contains(where: \.isNumber) { variety += 1 }
-        if password.contains(where: { !$0.isLetter && !$0.isNumber }) { variety += 1 }
-
-        if password.count >= 12 && variety >= 3 { return .strong }
-        if variety >= 2 || password.count >= 12 { return .good }
-        return .fair
-    }
+/// 登录页中可获得键盘焦点的输入框。
+enum LoginField: Hashable {
+    case email
+    case passwordSecure
+    case passwordPlain
+    case serverAddress
+    case serverName
+    case apiPort
+    case signalPort
+    case relayPort
 }
 
-/// 登录 / 注册页:邮箱 + 密码,对接本地/远程 rabbitcontrol-server。
+/// 表单末尾（主按钮所在区域）的滚动锚点：出现错误或检测结果时滚动到此处，保证提示与主按钮同时可见。
+enum LoginScrollAnchor: Hashable {
+    case formEnd
+}
+
+/// 登录 / 注册页：品牌主视觉 + 表单，对接本地 / 远程 rabbitcontrol-server。
+///
+/// - iPhone 竖屏：上方品牌区（远控连接动效）+ 底部上浮表单面板，开始输入时品牌区收起为紧凑标题。
+/// - iPhone 横屏与 iPad：左侧全高品牌栏 + 右侧表单栏。
+/// - 未配置服务器时先进入服务器引导，检测连接通过后再登录；品牌区顶部的服务器胶囊可随时切换、添加或管理服务器。
 struct LoginView: View {
-    @State private var email = ""
+    private enum Stage: Equatable {
+        case server(canGoBack: Bool)
+        case account
+    }
+
+    @State private var stage: Stage
+    @State private var mode: LoginMode = .login
+    @State private var email: String
     @State private var password = ""
-    @State private var isRegisterMode = false
     @State private var isPasswordVisible = false
     @State private var emailTouched = false
+    @State private var prefersManualEmail = false
     @State private var isWorking = false
     @State private var loginUiError: RCUiError?
+    @State private var credentialsRejected = false
     @State private var errorShakeTrigger = 0
-    @State private var showServer = false
-    @State private var observedServerTarget = AuthService.shared.serverTarget
+    @State private var showServerManager = false
+    @State private var showForgotPassword = false
+    @State private var reachability: LoginServerReachability = .unknown
+    @State private var reachabilityRequest = 0
+    @State private var revealRequest = 0
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.dynamicTypeSize) private var typeSize
-    @FocusState private var focus: Field?
-    @State private var viewportSize = CGSize.zero
-
-    private enum Field: Hashable {
-        case email
-        case passwordSecure
-        case passwordPlain
-    }
+    @FocusState private var focus: LoginField?
 
     private var auth: AuthService { .shared }
-    private var landscape: Bool { verticalSizeClass == .compact && !typeSize.isAccessibilitySize }
-    private var isPadTwoColumn: Bool {
-        horizontalSizeClass == .regular
-            && verticalSizeClass == .regular
-            && RCLayout.prefersTwoColumnLogin(
-                horizontalSizeClass: horizontalSizeClass,
-                verticalSizeClass: verticalSizeClass,
-                viewportSize: viewportSize,
-                isAccessibilityType: typeSize.isAccessibilitySize
-            )
+    private let panelOverlap: CGFloat = 28
+
+    init() {
+        let auth = AuthService.shared
+        let needsSetup = LoginValidation.needsServerSetup(current: auth.serverTarget, savedServers: auth.savedServers)
+        _stage = State(initialValue: needsSetup ? .server(canGoBack: false) : .account)
+        _email = State(initialValue: auth.rememberedEmail ?? "")
     }
+
+    // MARK: - 派生状态
+
     private var trimmedEmail: String { email.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var emailIsValid: Bool { LoginValidation.isValidEmail(trimmedEmail) }
     private var isPasswordFocused: Bool { focus == .passwordSecure || focus == .passwordPlain }
     private var passwordStrength: LoginValidation.PasswordStrength { LoginValidation.evaluatePassword(password) }
+    private var registrationAllowed: Bool { auth.isRegistrationAllowed() }
+    private var compactHeight: Bool { verticalSizeClass == .compact }
 
     private var showEmailWarning: Bool {
-        emailTouched && !trimmedEmail.isEmpty && !LoginValidation.isValidEmail(trimmedEmail)
+        emailTouched && !trimmedEmail.isEmpty && !emailIsValid
     }
 
     private var canSubmit: Bool {
-        !isWorking
-            && LoginValidation.isValidEmail(trimmedEmail)
-            && (isRegisterMode ? password.count >= 8 : !password.isEmpty)
+        !isWorking && emailIsValid && (mode == .register ? password.count >= 8 : !password.isEmpty)
     }
 
-    private var submitTitle: String {
-        if isWorking {
-            return isRegisterMode ? "正在注册…" : "正在登录…"
+    private var submitTitle: String { mode == .register ? "注册并登录" : "登录" }
+
+    private var workingTitle: String {
+        switch auth.authPhase {
+        case .connecting: "正在连接服务器…"
+        case .authenticating: mode == .register ? "正在创建账号…" : "正在验证账号…"
+        case .idle: mode == .register ? "正在注册…" : "正在登录…"
         }
-        return isRegisterMode ? "注册并登录" : "登录"
     }
 
-    private var currentSavedServer: AuthService.SavedServer? {
-        auth.savedServers.first(where: { $0.target == auth.serverTarget })
+    private var modeSubtitle: String {
+        if !registrationAllowed { return "当前服务器未开放自助注册，如需账号请联系管理员" }
+        return mode == .register ? "创建账号后，即可在多台设备间安全地远程协助" : "登录以查看和控制账号下的设备"
+    }
+
+    private var rememberedEmail: String? {
+        guard let remembered = auth.rememberedEmail, !remembered.isEmpty else { return nil }
+        return remembered
+    }
+
+    private var showsAccountCard: Bool {
+        guard mode == .login, !prefersManualEmail, focus != .email, let rememberedEmail else { return false }
+        return trimmedEmail.caseInsensitiveCompare(rememberedEmail) == .orderedSame
     }
 
     private var currentServerTitle: String {
-        if let name = currentSavedServer?.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+        if let name = auth.savedServers.first(where: { $0.target == auth.serverTarget })?.name?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             return name
         }
-        if auth.serverTarget == .local {
-            return "本机默认服务"
-        }
-        return auth.serverTarget.host
+        return auth.serverTarget == .local ? "本机调试服务" : auth.serverTarget.host
     }
 
     private var currentServerAddress: String {
         "\(auth.serverTarget.host):\(auth.serverTarget.effectiveAPIPort)"
+    }
+
+    /// 服务器菜单列表，保证当前服务器一定在列。
+    private var menuServers: [AuthService.SavedServer] {
+        var list = auth.savedServers
+        if !list.contains(where: { $0.target == auth.serverTarget }) {
+            let name = auth.serverTarget == .local ? "本机调试服务" : nil
+            list.insert(AuthService.SavedServer(name: name, target: auth.serverTarget, email: nil), at: 0)
+        }
+        return list
     }
 
     private var shouldSuggestServerConfig: Bool {
@@ -157,373 +135,439 @@ struct LoginView: View {
             || err.code.hasPrefix("server.")
     }
 
-    var body: some View {
-        ScrollView {
-            Group {
-                if isPadTwoColumn {
-                    padWorkspaceCard
-                        .frame(minHeight: max(viewportSize.height - 64, 420))
-                } else if landscape {
-                    HStack(alignment: .center, spacing: 28) {
-                        VStack(alignment: .leading, spacing: 14) {
-                            landscapeHeader
-                            serverSection
-                        }
-                        .frame(maxWidth: 268, alignment: .leading)
+    private var heroTagline: String {
+        if case .server = stage { return "连接自托管服务器，开启跨设备远程控制" }
+        return "随时随地，安全掌控你的每一台电脑"
+    }
 
-                        fieldsCard
-                            .frame(maxWidth: 380)
-                    }
-                } else {
-                    VStack(spacing: focus == nil ? 22 : 14) {
-                        portraitHeader
-                        fieldsCard
-                        serverSection
-                    }
-                    .frame(maxWidth: 420)
-                }
+    private static let versionLine: String = {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+        return "RabbitControl \(version) · Core \(CoreClient.coreVersion)"
+    }()
+
+    // MARK: - 布局
+
+    var body: some View {
+        GeometryReader { proxy in
+            if RCLayout.prefersTwoColumnLogin(
+                horizontalSizeClass: horizontalSizeClass,
+                verticalSizeClass: verticalSizeClass,
+                viewportSize: proxy.size,
+                isAccessibilityType: typeSize.isAccessibilitySize
+            ) {
+                splitLayout(proxy.size)
+            } else {
+                stackedLayout(proxy.size)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, isPadTwoColumn ? 32 : (landscape ? 12 : (focus != nil ? 16 : 32)))
-            .frame(maxWidth: .infinity)
         }
-        .onGeometryChange(for: CGSize.self) { geo in
-            geo.size
-        } action: { newSize in
-            viewportSize = newSize
+        .sheet(isPresented: $showServerManager) { ServerConfigSheet() }
+        .alert("忘记密码？", isPresented: $showForgotPassword) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text("RabbitControl 账号由自托管服务器统一管理。请联系「\(currentServerTitle)」的管理员重置密码，重置后首次登录需设置新密码。")
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .scrollDismissesKeyboard(.interactively)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if focus != nil { focus = nil }
-        }
-        .sheet(isPresented: $showServer) { ServerConfigSheet() }
-        .onAppear {
-            observedServerTarget = auth.serverTarget
-            if email.isEmpty, let remembered = auth.rememberedEmail {
-                email = remembered
-            }
-            refreshServerRegistrationPolicy()
-        }
-        .onChange(of: showServer) {
-            guard !showServer else { return }
-            syncServerSelectionIfNeeded()
-        }
-        .onChange(of: auth.isRegistrationAllowed()) { _, allowed in
-            if !allowed && isRegisterMode {
-                isRegisterMode = false
-            }
+        .onAppear(perform: refreshReachability)
+        .onChange(of: auth.serverTarget) { handleServerChange() }
+        .onChange(of: registrationAllowed) { _, allowed in
+            if !allowed, mode == .register { mode = .login }
         }
         .onChange(of: focus) { oldValue, newValue in
             if oldValue == .email, newValue != .email, !trimmedEmail.isEmpty {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    emailTouched = true
-                }
+                withAnimation(.easeOut(duration: 0.16)) { emailTouched = true }
             }
         }
         .onChange(of: email) {
             if trimmedEmail.isEmpty { emailTouched = false }
-            if loginUiError != nil { loginUiError = nil }
+            clearError()
         }
         .onChange(of: password) {
-            if loginUiError != nil { loginUiError = nil }
+            credentialsRejected = false
+            clearError()
         }
-        .animation(.snappy(duration: 0.22), value: focus != nil)
-        .background(RCColor.bgPage.ignoresSafeArea())
+        .sensoryFeedback(.selection, trigger: mode)
     }
 
-    // MARK: - 顶部品牌区
+    /// iPhone 竖屏 / iPad 窄分屏：品牌区在上，表单面板自底部上浮；输入时品牌区收起，给键盘让出空间。
+    private func stackedLayout(_ size: CGSize) -> some View {
+        let compactHero = focus != nil || typeSize.isAccessibilitySize || size.height < 560
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: -panelOverlap) {
+                    stackedHero(compact: compactHero, viewport: size)
+                    stackedPanel
+                        .frame(maxHeight: compactHero ? .infinity : nil, alignment: .top)
+                }
+                .frame(minHeight: size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollDismissesKeyboard(.interactively)
+            .background { LoginBrandBackground().ignoresSafeArea() }
+            .animation(.snappy(duration: 0.32), value: compactHero)
+            .onChange(of: revealRequest) { reveal(with: proxy) }
+        }
+    }
 
-    private var portraitHeader: some View {
-        VStack(spacing: focus == nil ? 10 : 6) {
-            brandBadge(size: focus == nil ? 58 : 42, cornerRadius: focus == nil ? 14 : 10)
+    private func stackedHero(compact: Bool, viewport: CGSize) -> some View {
+        VStack(spacing: 0) {
+            // 点按空白处收起键盘的手势只垫在内容之下，不能包住服务器胶囊与输入框：
+            // 祖先视图上的轻点手势会让 Menu 无法弹出，也会吞掉输入框定位光标的触摸
+            heroTopBar
+                .frame(maxWidth: .infinity)
+                .padding(.top, 8)
+                .background { keyboardDismissArea }
 
+            stackedHeroBody(compact: compact, viewport: viewport)
+                .contentShape(Rectangle())
+                .onTapGesture { focus = nil }
+        }
+        .padding(.horizontal, 24)
+        .padding(.bottom, panelOverlap)
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func stackedHeroBody(compact: Bool, viewport: CGSize) -> some View {
+        let roomy = viewport.height >= 700
+        let illustrationScale = min(roomy ? 1 : 0.86, (viewport.width - 48) / 300)
+        VStack(spacing: 0) {
+            if compact {
+                HStack(spacing: 10) {
+                    LoginBrandMark(size: 30)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 30 * 0.235, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.7), lineWidth: 1)
+                        }
+                    Text("RabbitControl")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white)
+                        .accessibilityAddTraits(.isHeader)
+                }
+                .padding(.top, 14)
+                .padding(.bottom, 20)
+                .transition(.opacity)
+            } else {
+                Spacer(minLength: 18)
+                LoginConnectionIllustration(scale: illustrationScale)
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                heroTitles(large: roomy)
+                    .padding(.top, roomy ? 22 : 14)
+                Spacer(minLength: 24)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var keyboardDismissArea: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .onTapGesture { focus = nil }
+    }
+
+    private var stackedPanel: some View {
+        VStack(spacing: 16) {
+            stageContent
+                .frame(maxWidth: 460)
+            Text(Self.versionLine)
+                .font(.caption2)
+                .foregroundStyle(RCColor.textDisabled)
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 26)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity)
+        .background { keyboardDismissArea }
+        .background(alignment: .top) {
+            UnevenRoundedRectangle(topLeadingRadius: 30, topTrailingRadius: 30, style: .continuous)
+                .fill(RCColor.bgWindow)
+                .padding(.bottom, -800)
+                .shadow(color: .black.opacity(0.14), radius: 24, y: -4)
+        }
+    }
+
+    /// iPhone 横屏与 iPad：左侧全高品牌栏，右侧表单栏垂直居中。
+    private func splitLayout(_ size: CGSize) -> some View {
+        let short = size.height < 520
+        let brandWidth = min(max(size.width * 0.42, 280), 560)
+        return HStack(spacing: 0) {
+            brandPane(width: brandWidth, height: size.height, short: short)
+                .frame(width: brandWidth)
+                .frame(maxHeight: .infinity)
+                .background { LoginBrandBackground().ignoresSafeArea() }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    stageContent
+                        .frame(maxWidth: 400)
+                        .padding(.horizontal, short ? 28 : 44)
+                        .padding(.vertical, short ? 16 : 36)
+                        .frame(maxWidth: .infinity, minHeight: size.height)
+                        .background { keyboardDismissArea }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollDismissesKeyboard(.interactively)
+                .background(RCColor.bgWindow.ignoresSafeArea())
+                .onChange(of: revealRequest) { reveal(with: proxy) }
+            }
+        }
+    }
+
+    private func brandPane(width: CGFloat, height: CGFloat, short: Bool) -> some View {
+        let illustrationScale = min(short ? 0.74 : 1.15, (width - 48) / 300)
+        return VStack(spacing: 0) {
+            HStack {
+                heroTopBar
+                Spacer(minLength: 0)
+            }
+            .background { keyboardDismissArea }
+            brandPaneBody(height: height, short: short, illustrationScale: illustrationScale)
+                .contentShape(Rectangle())
+                .onTapGesture { focus = nil }
+        }
+        .padding(.horizontal, short ? 20 : 32)
+        .padding(.vertical, short ? 12 : 28)
+    }
+
+    private func brandPaneBody(height: CGFloat, short: Bool, illustrationScale: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 12)
+            LoginConnectionIllustration(scale: illustrationScale)
+            heroTitles(large: !short)
+                .padding(.top, short ? 10 : 24)
+            if !short && height >= 640 {
+                VStack(alignment: .leading, spacing: 16) {
+                    LoginFeatureRow(icon: .display, title: "高清低延迟远程桌面", detail: "硬件解码，触控与键鼠精准映射")
+                    LoginFeatureRow(icon: .fileTransfer, title: "文件传输 · 终端 · 端口映射", detail: "常用运维工具随时可用")
+                    LoginFeatureRow(icon: .security, title: "自托管服务器", detail: "账号与设备数据由你掌控")
+                }
+                .frame(maxWidth: 340, alignment: .leading)
+                .padding(.top, 36)
+            }
+            Spacer(minLength: 12)
+            if !short {
+                HStack {
+                    Text(Self.versionLine)
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.55))
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var heroTopBar: some View {
+        switch stage {
+        case .account:
+            LoginServerPill(
+                title: currentServerTitle,
+                reachability: reachability,
+                servers: menuServers,
+                current: auth.serverTarget,
+                onSelect: selectServer,
+                onRecheck: refreshReachability,
+                onAdd: { setStage(.server(canGoBack: true)) },
+                onManage: openServerManager
+            )
+            .disabled(isWorking)
+        case .server(let canGoBack):
+            if canGoBack {
+                Color.clear.frame(height: 34)
+            } else {
+                LoginStepIndicator(current: 0)
+            }
+        }
+    }
+
+    private func heroTitles(large: Bool) -> some View {
+        VStack(spacing: 8) {
             Text("RabbitControl")
-                .font(focus == nil ? .title.bold() : .title2.bold())
-                .foregroundStyle(RCColor.textPrimary)
-
-            Text(isRegisterMode ? "创建账号，在多台设备间使用远程协助" : "登录以查看和控制账号下的设备")
+                .font(large ? .largeTitle.weight(.bold) : .title.weight(.bold))
+                .foregroundStyle(.white)
+                .accessibilityAddTraits(.isHeader)
+            Text(heroTagline)
                 .font(.subheadline)
-                .foregroundStyle(RCColor.textSecondary)
+                .foregroundStyle(.white.opacity(0.82))
                 .multilineTextAlignment(.center)
                 .contentTransition(.opacity)
         }
-        .padding(.top, focus == nil ? 4 : 0)
     }
 
-    private var landscapeHeader: some View {
-        HStack(spacing: 12) {
-            brandBadge(size: 44, cornerRadius: 11)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("RabbitControl")
-                    .font(.title3.bold())
-                    .foregroundStyle(RCColor.textPrimary)
-                Text(isRegisterMode ? "创建账号，跨设备远程协助" : "登录以查看和控制账号下的设备")
-                    .font(.footnote)
+    // MARK: - 阶段内容
+
+    private var stageContent: some View {
+        ZStack(alignment: .top) {
+            switch stage {
+            case .server(let canGoBack):
+                LoginServerSetupView(
+                    canGoBack: canGoBack,
+                    compact: compactHeight,
+                    focus: $focus,
+                    onBack: { setStage(.account) },
+                    onConnected: { setStage(.account) },
+                    onReveal: { revealRequest += 1 }
+                )
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            case .account:
+                accountForm
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+            }
+        }
+    }
+
+    private var accountForm: some View {
+        VStack(alignment: .leading, spacing: compactHeight ? 12 : 18) {
+            VStack(alignment: .leading, spacing: 4) {
+                LoginModeTabs(mode: modeBinding, registrationAllowed: registrationAllowed, isDisabled: isWorking)
+                Text(modeSubtitle)
+                    .font(.subheadline)
                     .foregroundStyle(RCColor.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .contentTransition(.opacity)
+                    .accessibilityIdentifier(registrationAllowed ? "login.modeSubtitle" : "login.registrationDisabledHint")
             }
-        }
-    }
 
-    private var padWorkspaceCard: some View {
-        HStack(alignment: .center, spacing: 0) {
-            VStack(alignment: .leading, spacing: 18) {
-                brandBadge(size: 56, cornerRadius: 14)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("RabbitControl")
-                        .font(.title.bold())
-                        .foregroundStyle(RCColor.textPrimary)
-                    Text(isRegisterMode ? "创建账号后，即可在 iPad 上统一管理并远程操控多台电脑。" : "登录你的账号，在大屏工作台中查看设备状态、启动高清远控或打开终端。")
-                        .font(.subheadline)
-                        .foregroundStyle(RCColor.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                RCColor.divider.frame(height: 0.5)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("当前连接服务器")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(RCColor.textSecondary)
-                    serverSection
-                }
+            VStack(alignment: .leading, spacing: 12) {
+                identitySection
+                passwordSection
             }
-            .padding(28)
-            .frame(maxWidth: 330, alignment: .leading)
-
-            RCColor.divider
-                .frame(width: 0.5)
-                .padding(.vertical, 24)
-
-            VStack(alignment: .leading, spacing: 14) {
-                Text(isRegisterMode ? "注册账号" : "账号登录")
-                    .font(.title3.bold())
-                    .foregroundStyle(RCColor.textPrimary)
-
-                emailInputSection
-                passwordInputSection
-
-                if let loginUiError {
-                    RCInlineErrorView(
-                        error: loginUiError,
-                        actionLabelOverride: shouldSuggestServerConfig ? "检查服务器" : nil,
-                        onAction: shouldSuggestServerConfig ? { _ in
-                            focus = nil
-                            showServer = true
-                        } : nil
-                    )
-                    .accessibilityIdentifier("login.errorBanner")
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-
-                submitButton
-                    .padding(.top, 4)
-
-                switchModeButton
-            }
-            .padding(28)
-            .frame(maxWidth: 420)
-            .keyframeAnimator(initialValue: CGFloat.zero, trigger: errorShakeTrigger) { content, offset in
-                content.offset(x: offset)
-            } keyframes: { _ in
-                CubicKeyframe(-8, duration: 0.055)
-                CubicKeyframe(7, duration: 0.055)
-                CubicKeyframe(-5, duration: 0.055)
-                CubicKeyframe(4, duration: 0.055)
-                CubicKeyframe(0, duration: 0.07)
-            }
-        }
-        .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(RCColor.popoverStroke, lineWidth: 1)
-        }
-        .shadow(color: .black.opacity(0.06), radius: 18, y: 6)
-    }
-
-    private func brandBadge(size: CGFloat, cornerRadius: CGFloat) -> some View {
-        Group {
-            if let icon = Self.bundledAppIcon {
-                Image(uiImage: icon)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFill()
-                    .scaleEffect(1.06)
-            } else {
-                ZStack {
-                    LinearGradient(
-                        colors: [Color(hex: 0x3C8CE7), RCColor.accent],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    RabbitIcon(.devices, size: size * 0.52)
-                        .foregroundStyle(.white)
-                }
-            }
-        }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .shadow(color: RCColor.accent.opacity(0.20), radius: 10, y: 4)
-        .accessibilityHidden(true)
-    }
-
-    private static let bundledAppIcon: UIImage? = {
-        if let icons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
-           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
-           let files = primary["CFBundleIconFiles"] as? [String],
-           let name = files.last,
-           let image = UIImage(named: name) {
-            return image
-        }
-        return UIImage(named: "AppIcon")
-    }()
-
-    // MARK: - 登录 / 注册表单卡
-
-    private var fieldsCard: some View {
-        VStack(spacing: landscape ? 10 : 12) {
-            emailInputSection
-            passwordInputSection
 
             if let loginUiError {
                 RCInlineErrorView(
                     error: loginUiError,
                     actionLabelOverride: shouldSuggestServerConfig ? "检查服务器" : nil,
-                    onAction: shouldSuggestServerConfig ? { _ in
-                        focus = nil
-                        showServer = true
-                    } : nil
+                    onAction: shouldSuggestServerConfig ? { _ in openServerManager() } : nil,
+                    onDismiss: {
+                        withAnimation(.snappy(duration: 0.2)) { self.loginUiError = nil }
+                    }
                 )
                 .accessibilityIdentifier("login.errorBanner")
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            submitButton
-                .padding(.top, 2)
-
-            if auth.isRegistrationAllowed() {
-                switchModeButton
-            } else {
-                Text("当前服务器已关闭新用户自助注册，请联系管理员开通账号")
-                    .font(.caption)
-                    .foregroundStyle(RCColor.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, minHeight: landscape ? 28 : 32)
-                    .accessibilityIdentifier("login.registrationDisabledHint")
+            VStack(spacing: 12) {
+                submitButton
+                LoginSecurityNote(
+                    secure: reachability.probedSecure ?? auth.serverTarget.useHTTPS,
+                    address: currentServerAddress
+                )
             }
+            .id(LoginScrollAnchor.formEnd)
         }
-        .padding(landscape ? 16 : 18)
-        .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(RCColor.popoverStroke, lineWidth: 1)
-        }
-        .shadow(color: .black.opacity(0.05), radius: 14, y: 5)
-        .keyframeAnimator(initialValue: CGFloat.zero, trigger: errorShakeTrigger) { content, offset in
-            content.offset(x: offset)
-        } keyframes: { _ in
-            CubicKeyframe(-8, duration: 0.055)
-            CubicKeyframe(7, duration: 0.055)
-            CubicKeyframe(-5, duration: 0.055)
-            CubicKeyframe(4, duration: 0.055)
-            CubicKeyframe(0, duration: 0.07)
+        .loginShake(trigger: errorShakeTrigger)
+        .animation(.snappy(duration: 0.25), value: loginUiError)
+        .animation(.snappy(duration: 0.25), value: mode)
+        .animation(.snappy(duration: 0.25), value: showsAccountCard)
+    }
+
+    private var modeBinding: Binding<LoginMode> {
+        Binding(
+            get: { mode },
+            set: { newValue in
+                mode = newValue
+                loginUiError = nil
+                credentialsRejected = false
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var identitySection: some View {
+        if showsAccountCard, let rememberedEmail {
+            LoginAccountCard(
+                email: rememberedEmail,
+                serverName: currentServerTitle,
+                onSwitch: useAnotherAccount,
+                onTap: focusPassword
+            )
+            .background { hiddenUsernameField }
+            .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
+        } else {
+            emailField
+                .transition(.opacity)
         }
     }
 
-    private var emailInputSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                RabbitIcon(.mail, size: 18)
-                    .foregroundStyle(focus == .email ? RCColor.accent : RCColor.textSecondary)
+    /// 身份卡模式下保留不可见的用户名输入框，便于系统密码自动填充关联账号。
+    private var hiddenUsernameField: some View {
+        TextField("", text: $email)
+            .textContentType(.username)
+            .opacity(0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
 
-                TextField("邮箱", text: $email)
+    private var emailField: some View {
+        let focused = focus == .email
+        return VStack(alignment: .leading, spacing: 6) {
+            LoginFieldShell(
+                icon: .mail,
+                label: "邮箱",
+                isFocused: focused,
+                isRaised: focused || !email.isEmpty,
+                tone: showEmailWarning ? .error : .normal,
+                onTap: { focus = .email }
+            ) {
+                TextField("", text: $email, prompt: focused ? Text(verbatim: "name@example.com") : nil)
                     .textContentType(.username)
-                    .focused($focus, equals: .email)
-                    .submitLabel(.next)
-                    .onSubmit(focusPassword)
                     .keyboardType(.emailAddress)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .submitLabel(.next)
+                    .onSubmit(focusPassword)
+                    .focused($focus, equals: .email)
                     .disabled(isWorking)
+                    .accessibilityLabel("邮箱")
                     .accessibilityIdentifier("login.email")
-
-                if !email.isEmpty && !isWorking {
-                    Button {
+            } accessory: {
+                if !email.isEmpty, !isWorking, focused || !emailIsValid {
+                    LoginClearButton(label: "清除邮箱") {
                         email = ""
                         emailTouched = false
                         focus = .email
-                    } label: {
-                        RabbitIcon(.close, size: 12)
-                            .foregroundStyle(RCColor.textSecondary)
-                            .frame(width: 24, height: 24)
-                            .background(Color.secondary.opacity(0.14), in: Circle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清除邮箱")
                     .accessibilityIdentifier("login.clearEmail")
-                } else if email.isEmpty, let remembered = auth.rememberedEmail, !remembered.isEmpty, !isWorking {
-                    Button {
-                        email = remembered
-                        focusPassword()
-                    } label: {
-                        Text("最近账号")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(RCColor.accent)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(RCColor.accent.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("填入最近登录邮箱 \(remembered)")
-                    .accessibilityIdentifier("login.fillRememberedEmail")
+                } else if emailIsValid {
+                    RabbitIcon(.checkmark, size: 15)
+                        .foregroundStyle(RCColor.online)
+                        .accessibilityHidden(true)
                 }
-            }
-            .padding(.horizontal, 12)
-            .frame(minHeight: landscape ? 44 : 48)
-            .background(RCColor.bgPage, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(emailBorderColor, lineWidth: focus == .email || showEmailWarning ? 1.5 : 0.5)
             }
 
             if showEmailWarning {
-                Text("请输入有效的邮箱地址（如 name@example.com）")
+                Text("请输入有效的邮箱地址，如 name@example.com")
                     .font(.caption)
                     .foregroundStyle(RCColor.danger)
+                    .padding(.horizontal, 4)
                     .transition(.opacity)
             }
         }
     }
 
-    private var emailBorderColor: Color {
-        if showEmailWarning { return RCColor.danger.opacity(0.75) }
-        if focus == .email { return RCColor.accent }
-        return RCColor.stroke.opacity(0.35)
-    }
-
-    private var passwordInputSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                RabbitIcon(.lock, size: 18)
-                    .foregroundStyle(isPasswordFocused ? RCColor.accent : RCColor.textSecondary)
-
+    private var passwordSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LoginFieldShell(
+                icon: .lock,
+                label: mode == .register ? "设置密码（至少 8 位）" : "密码",
+                isFocused: isPasswordFocused,
+                isRaised: isPasswordFocused || !password.isEmpty,
+                tone: credentialsRejected ? .error : .normal,
+                onTap: focusPassword
+            ) {
                 // 同时保留 SecureField 与明文 TextField 在视图树中，避免切换显隐时 SecureField 卸载误触系统「保存密码？」弹窗
                 ZStack {
-                    SecureField(isRegisterMode ? "设置密码（至少 8 位）" : "密码", text: $password)
-                        .textContentType(isRegisterMode ? .newPassword : .password)
+                    SecureField("", text: $password)
+                        .textContentType(mode == .register ? .newPassword : .password)
                         .focused($focus, equals: .passwordSecure)
                         .submitLabel(.go)
                         .onSubmit(submit)
                         .opacity(isPasswordVisible ? 0 : 1)
                         .allowsHitTesting(!isPasswordVisible)
                         .accessibilityHidden(isPasswordVisible)
+                        .accessibilityLabel("密码")
                         .accessibilityIdentifier("login.password")
 
-                    TextField(isRegisterMode ? "设置密码（至少 8 位）" : "密码", text: $password)
-                        .textContentType(isRegisterMode ? .newPassword : .password)
+                    TextField("", text: $password)
+                        .textContentType(mode == .register ? .newPassword : .password)
                         .focused($focus, equals: .passwordPlain)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -532,13 +576,12 @@ struct LoginView: View {
                         .opacity(isPasswordVisible ? 1 : 0)
                         .allowsHitTesting(isPasswordVisible)
                         .accessibilityHidden(!isPasswordVisible)
+                        .accessibilityLabel("密码")
                         .accessibilityIdentifier("login.password")
                 }
                 .disabled(isWorking)
-
-                Button {
-                    togglePasswordVisibility()
-                } label: {
+            } accessory: {
+                Button(action: togglePasswordVisibility) {
                     RabbitIcon(isPasswordVisible ? .eyeOff : .eye, size: 18)
                         .foregroundStyle(isPasswordVisible ? RCColor.accent : RCColor.textSecondary)
                         .frame(width: 32, height: 32)
@@ -549,42 +592,27 @@ struct LoginView: View {
                 .accessibilityLabel(isPasswordVisible ? "隐藏密码" : "显示密码")
                 .accessibilityIdentifier("login.togglePassword")
             }
-            .padding(.horizontal, 12)
-            .frame(minHeight: landscape ? 44 : 48)
-            .background(RCColor.bgPage, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(
-                        isPasswordFocused ? RCColor.accent : RCColor.stroke.opacity(0.35),
-                        lineWidth: isPasswordFocused ? 1.5 : 0.5
-                    )
-            }
 
-            if isRegisterMode && !password.isEmpty {
-                passwordStrengthBar
-                    .transition(.opacity)
-            }
-        }
-    }
-
-    private var passwordStrengthBar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 4) {
-                ForEach(1...3, id: \.self) { index in
-                    Capsule()
-                        .fill(index <= passwordStrength.filledSegments ? passwordStrength.tint : Color.secondary.opacity(0.20))
-                        .frame(width: 22, height: 4)
+            if mode == .register {
+                if !password.isEmpty {
+                    LoginPasswordStrengthMeter(strength: passwordStrength)
+                        .transition(.opacity)
+                }
+            } else {
+                HStack {
+                    Spacer(minLength: 0)
+                    Button("忘记密码？") {
+                        focus = nil
+                        showForgotPassword = true
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(RCColor.accent)
+                    .buttonStyle(.plain)
+                    .disabled(isWorking)
+                    .accessibilityIdentifier("login.forgotPassword")
                 }
             }
-            Text(passwordStrength.hint)
-                .font(.caption)
-                .foregroundStyle(passwordStrength == .tooShort(remaining: 8 - password.count) ? RCColor.warning : RCColor.textSecondary)
-                .lineLimit(1)
-            Spacer(minLength: 0)
         }
-        .animation(.easeOut(duration: 0.18), value: passwordStrength)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("login.passwordStrength")
     }
 
     private var submitButton: some View {
@@ -594,163 +622,59 @@ struct LoginView: View {
                     ProgressView()
                         .controlSize(.small)
                         .tint(.white)
-                    Text(submitTitle)
-                        .fontWeight(.semibold)
+                    Text(workingTitle)
+                        .contentTransition(.opacity)
                 } else {
                     Text(submitTitle)
-                        .fontWeight(.semibold)
                     RabbitIcon(.arrowRight, size: 16)
                 }
             }
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: landscape ? 44 : 48)
+            .animation(.easeOut(duration: 0.2), value: workingTitle)
         }
-        .buttonStyle(RCLoginPrimaryButtonStyle(enabled: canSubmit))
+        .buttonStyle(LoginPrimaryButtonStyle(enabled: canSubmit || isWorking, height: compactHeight ? 48 : 52))
         .disabled(!canSubmit)
-        .accessibilityLabel(submitTitle)
+        .accessibilityLabel(isWorking ? workingTitle : submitTitle)
         .accessibilityIdentifier("login.submit")
     }
 
-    private var switchModeButton: some View {
-        Button {
-            focus = nil
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            withAnimation(.snappy(duration: 0.22)) {
-                isRegisterMode.toggle()
-                loginUiError = nil
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text(isRegisterMode ? "已有账号？" : "没有账号？")
-                    .foregroundStyle(RCColor.textSecondary)
-                Text(isRegisterMode ? "去登录" : "去注册")
-                    .fontWeight(.semibold)
-                    .foregroundStyle(RCColor.accent)
-            }
-            .font(.subheadline)
-            .frame(maxWidth: .infinity, minHeight: landscape ? 32 : 38)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(isWorking)
-        .accessibilityLabel(isRegisterMode ? "已有账号？去登录" : "没有账号？去注册")
-        .accessibilityIdentifier("login.switchMode")
-    }
+    // MARK: - 动作
 
-    // MARK: - 服务器状态与快速切换
-
-    private var serverSection: some View {
-        VStack(alignment: (landscape || isPadTwoColumn) ? .leading : .center, spacing: 8) {
-            Button {
-                focus = nil
-                showServer = true
-            } label: {
-                HStack(spacing: 10) {
-                    RabbitIcon(.server, size: 16)
-                        .foregroundStyle(RCColor.accent)
-                        .frame(width: 30, height: 30)
-                        .background(RCColor.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        HStack(spacing: 6) {
-                            Text(currentServerTitle)
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(RCColor.textPrimary)
-                                .lineLimit(1)
-
-                            Text(auth.serverTarget.useHTTPS ? "HTTPS" : "HTTP")
-                                .font(.system(size: 10, weight: .semibold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(
-                                    (auth.serverTarget.useHTTPS ? RCColor.online : RCColor.warning).opacity(0.15),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(auth.serverTarget.useHTTPS ? RCColor.online : RCColor.warning)
-                        }
-
-                        Text(currentServerAddress)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(RCColor.textSecondary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 6)
-
-                    HStack(spacing: 2) {
-                        Text("设置")
-                            .font(.caption.weight(.medium))
-                        RabbitIcon(.chevronRight, size: 13)
-                    }
-                    .foregroundStyle(RCColor.textSecondary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(RCColor.popoverStroke, lineWidth: 1)
-                }
-            }
-            .buttonStyle(RCSurfacePressButtonStyle())
-            .disabled(isWorking)
-            .accessibilityLabel("服务器设置")
-            .accessibilityValue("\(currentServerTitle), \(currentServerAddress), \(auth.serverTarget.useHTTPS ? "HTTPS" : "HTTP")")
-            .accessibilityIdentifier("服务器设置")
-
-            if auth.savedServers.count > 1 {
-                savedServersStrip
+    /// 等新出现的提示完成布局后，再把表单末尾滚入可视区域。
+    private func reveal(with proxy: ScrollViewProxy) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(80))
+            withAnimation(.snappy(duration: 0.35)) {
+                proxy.scrollTo(LoginScrollAnchor.formEnd, anchor: .bottom)
             }
         }
     }
 
-    private var savedServersStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(auth.savedServers) { server in
-                    let selected = server.target == auth.serverTarget
-                    Button {
-                        guard !selected else { return }
-                        focus = nil
-                        auth.switchToServer(server)
-                        observedServerTarget = auth.serverTarget
-                        if let remembered = server.email, !remembered.isEmpty {
-                            email = remembered
-                        }
-                        loginUiError = nil
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        ToastCenter.shared.show("已切换至 \(server.displayName)")
-                    } label: {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(selected ? RCColor.accent : RCColor.textDisabled)
-                                .frame(width: 6, height: 6)
-                            Text(server.displayName)
-                                .font(.caption.weight(selected ? .semibold : .regular))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(selected ? RCColor.accent : RCColor.textSecondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            selected ? RCColor.accent.opacity(0.12) : RCColor.bgWindow,
-                            in: Capsule()
-                        )
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(selected ? RCColor.accent.opacity(0.35) : RCColor.popoverStroke, lineWidth: 1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isWorking)
-                    .accessibilityLabel("切换到服务器 \(server.displayName)")
-                }
-            }
-            .padding(.horizontal, 2)
-        }
+    private func setStage(_ next: Stage) {
+        focus = nil
+        withAnimation(.snappy(duration: 0.38)) { stage = next }
+        if next == .account { refreshReachability() }
     }
 
-    // MARK: - 动作处理
+    private func openServerManager() {
+        focus = nil
+        showServerManager = true
+    }
+
+    private func selectServer(_ server: AuthService.SavedServer) {
+        guard server.target != auth.serverTarget else { return }
+        focus = nil
+        auth.switchToServer(server)
+        ToastCenter.shared.show("已切换至 \(server.displayName)")
+    }
+
+    private func useAnotherAccount() {
+        withAnimation(.snappy(duration: 0.25)) {
+            prefersManualEmail = true
+            email = ""
+            password = ""
+        }
+        Task { @MainActor in focus = .email }
+    }
 
     private func focusPassword() {
         focus = isPasswordVisible ? .passwordPlain : .passwordSecure
@@ -760,37 +684,45 @@ struct LoginView: View {
         let wasPasswordFocused = isPasswordFocused
         isPasswordVisible.toggle()
         if wasPasswordFocused {
-            let nextField: Field = isPasswordVisible ? .passwordPlain : .passwordSecure
+            let nextField: LoginField = isPasswordVisible ? .passwordPlain : .passwordSecure
             Task { @MainActor in
                 focus = nextField
             }
         }
     }
 
-    private func syncServerSelectionIfNeeded() {
-        let serverChanged = auth.serverTarget != observedServerTarget
-        observedServerTarget = auth.serverTarget
-        if serverChanged {
-            loginUiError = nil
-            if let remembered = auth.rememberedEmail {
-                email = remembered
-            }
-            if !auth.isRegistrationAllowed() && isRegisterMode {
-                isRegisterMode = false
-            }
-            refreshServerRegistrationPolicy()
-        } else if email.isEmpty, let remembered = auth.rememberedEmail {
-            email = remembered
-        }
+    private func clearError() {
+        if loginUiError != nil { loginUiError = nil }
     }
 
-    private func refreshServerRegistrationPolicy() {
-        guard !AuthService.uiTestingMock, auth.serverTarget != .local else { return }
+    private func handleServerChange() {
+        // 登录过程中探测可能把目标升级为 HTTPS，此时不打断表单
+        guard !isWorking else { return }
+        loginUiError = nil
+        credentialsRejected = false
+        prefersManualEmail = false
+        if let rememberedEmail { email = rememberedEmail }
+        if !registrationAllowed, mode == .register { mode = .login }
+        refreshReachability()
+    }
+
+    private func refreshReachability() {
+        guard stage == .account, !AuthService.uiTestingMock else { return }
         let target = auth.serverTarget
+        reachabilityRequest += 1
+        let request = reachabilityRequest
+        reachability = .checking
         Task {
-            _ = await auth.probeServer(target)
-            if !auth.isRegistrationAllowed(for: target), isRegisterMode {
-                isRegisterMode = false
+            let result = await auth.probeServer(target)
+            guard request == reachabilityRequest, target == auth.serverTarget else { return }
+            switch result {
+            case .success(let probed):
+                reachability = .reachable(latency: probed.latency, secure: probed.target.useHTTPS)
+            case .failure:
+                reachability = .unreachable
+            }
+            if !auth.isRegistrationAllowed(for: target), mode == .register {
+                mode = .login
             }
         }
     }
@@ -800,60 +732,39 @@ struct LoginView: View {
         guard canSubmit else { return }
         focus = nil
         let cleanEmail = trimmedEmail
+        let secret = password
+        let registering = mode == .register
         email = cleanEmail
         isWorking = true
         loginUiError = nil
+        credentialsRejected = false
         Task {
             do {
-                if isRegisterMode {
-                    try await auth.register(email: cleanEmail, password: password)
+                if registering {
+                    try await auth.register(email: cleanEmail, password: secret)
                 } else {
-                    try await auth.login(email: cleanEmail, password: password)
+                    try await auth.login(email: cleanEmail, password: secret)
                 }
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
             } catch {
                 let resolved = (error as? AuthService.AuthError)?.uiError
                     ?? RCUiErrorCodec.fromError(error)
-                withAnimation(.easeOut(duration: 0.18)) {
+                withAnimation(.snappy(duration: 0.25)) {
                     loginUiError = resolved
+                    credentialsRejected = resolved.code == RCErrorCodes.authInvalidCredentials
+                }
+                if resolved.code.hasPrefix("network.") {
+                    reachability = .unreachable
                 }
                 if resolved.presentation == .modal {
                     RCErrorCenter.shared.present(resolved)
                 }
                 errorShakeTrigger += 1
+                revealRequest += 1
                 UINotificationFeedbackGenerator().notificationOccurred(.error)
             }
             isWorking = false
         }
-    }
-}
-
-private struct RCLoginPrimaryButtonStyle: ButtonStyle {
-    var enabled: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(.white)
-            .background(
-                backgroundColor(pressed: configuration.isPressed),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
-            .scaleEffect(configuration.isPressed && enabled ? 0.985 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-
-    private func backgroundColor(pressed: Bool) -> Color {
-        guard enabled else { return RCColor.accent.opacity(0.38) }
-        return pressed ? RCColor.accentPressed : RCColor.accent
-    }
-}
-
-private struct RCSurfacePressButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.78 : 1.0)
-            .scaleEffect(configuration.isPressed ? 0.99 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 

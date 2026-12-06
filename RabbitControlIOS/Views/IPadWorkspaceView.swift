@@ -52,7 +52,8 @@ struct IPadWorkspaceView: View {
                 case .profile:
                     IPadProfileSplitPane(
                         columnVisibility: $columnVisibility,
-                        prefersCollapsedSidebar: viewportSize.width > 0 && viewportSize.width < 940
+                        prefersCollapsedSidebar: viewportSize.width > 0 && viewportSize.width < 940,
+                        onShowDevices: { selection = .devices }
                     )
                 }
             }
@@ -213,9 +214,9 @@ struct IPadWorkspaceView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(runtime.signalRunning ? RCColor.online : RCColor.warning)
+                    .fill(runtime.signalStatus.tone.color)
                     .frame(width: 7, height: 7)
-                Text(runtime.signalRunning ? "信令在线" : "未连信令")
+                Text(runtime.signalStatus.text)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(RCColor.textPrimary)
                 Spacer(minLength: 4)
@@ -645,327 +646,121 @@ struct IPadDevicesSplitPane: View {
 // MARK: - iPad「我的」主从分栏设置中心
 
 struct IPadProfileSplitPane: View {
-    enum Panel: Hashable {
-        case remoteDefaults
-        case servers
-        case proxy
-        case appLock
-        case changePassword
-        case aboutDiagnostics
-    }
-
     @Binding var columnVisibility: NavigationSplitViewVisibility
     var prefersCollapsedSidebar: Bool
+    var onShowDevices: (() -> Void)?
 
-    @State private var selectedPanel: Panel = .remoteDefaults
+    @State private var selectedRoute: ProfileRoute = .display
     @State private var showLogoutConfirm = false
-    @State private var input = InteractionPrefs.shared
-    @State private var lockStore = AppLockStore.shared
+    @AppStorage(LocalDeviceName.defaultsKey) private var customDeviceName = ""
 
     private var auth: AuthService { .shared }
-    private var runtime: RuntimeService { .shared }
 
-    private var serverSummary: String {
-        let host = auth.serverTarget.host.isEmpty ? "未配置" : auth.serverTarget.host
-        return auth.savedServers.count > 1 ? "\(host) (\(auth.savedServers.count))" : host
-    }
-
-    private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
-    }
-
-    private var signalStatusText: String {
-        if runtime.signalRunning { return "信令在线" }
-        if let err = runtime.lastError, !err.isEmpty { return "信令异常：\(err)" }
-        return "信令连接中…"
+    private var localDeviceName: String {
+        let custom = LocalDeviceName.sanitize(customDeviceName)
+        return custom.isEmpty ? LocalDeviceName.defaultName : custom
     }
 
     var body: some View {
         HStack(spacing: 0) {
             menuColumn
-                .frame(width: prefersCollapsedSidebar ? 304 : 326)
+                .frame(width: prefersCollapsedSidebar ? 312 : 336)
 
             RCColor.divider.frame(width: 0.5)
 
             NavigationStack {
-                Group {
-                    switch selectedPanel {
-                    case .remoteDefaults:
-                        SettingsView()
-                    case .servers:
-                        ServerConfigSheet(embeddedInSplit: true)
-                    case .proxy:
-                        ProxySettingsView(embeddedInSplit: true)
-                    case .appLock:
-                        AppLockSettingsView()
-                    case .changePassword:
-                        ChangePasswordSheet(embeddedInSplit: true)
-                    case .aboutDiagnostics:
-                        AboutDiagnosticsSheet(appVersion: appVersion, embeddedInSplit: true)
-                    }
-                }
-                .frame(maxWidth: 680)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(RCColor.bgPage)
+                ProfileRouteDestination(route: selectedRoute)
+                    .frame(maxWidth: 720)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(RCColor.bgPage)
             }
-            .id(selectedPanel)
+            .id(selectedRoute)
         }
         .background(RCColor.bgPage)
     }
 
     private var menuColumn: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 8) {
-                    if columnVisibility == .detailOnly {
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) { columnVisibility = .all }
-                        } label: {
-                            Image(systemName: "sidebar.left")
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(RCColor.textPrimary)
-                                .frame(width: 34, height: 34)
-                                .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("展开导航侧边栏")
-                    }
+        List {
+            Section {
+                menuHeader
+                    .rcClearRow(EdgeInsets(top: 0, leading: 2, bottom: 8, trailing: 2))
+                ProfileHeroCard(compact: true, onShowDevices: onShowDevices, onShowServers: { select(.servers) })
+                    .rcClearRow()
+            }
 
-                    Text("我的")
-                        .font(.title2.bold())
-                        .foregroundStyle(RCColor.textPrimary)
+            ProfileMenuSections { route in
+                menuRow(route)
+            }
 
-                    Spacer()
-                }
-                .padding(.top, 2)
-
-                splitAccountCard
-
-                VStack(spacing: 4) {
-                    splitNavRow(
-                        panel: .remoteDefaults,
-                        icon: .settings,
-                        title: "远控默认设置",
-                        trailing: input.touchMode.label,
-                        id: "profile.设置"
-                    )
-                    splitNavRow(
-                        panel: .servers,
-                        icon: .server,
-                        title: "服务器管理",
-                        trailing: serverSummary,
-                        id: "profile.服务器设置"
-                    )
-                    splitNavRow(
-                        panel: .proxy,
-                        icon: .portMap,
-                        title: "网络代理",
-                        trailing: ProxyConfigStore.shared.config.summaryText,
-                        id: "profile.网络代理"
-                    )
-                    splitNavRow(
-                        panel: .appLock,
-                        icon: .lock,
-                        title: "本地应用锁",
-                        trailing: lockStore.isEnabled ? "已启用" : "未启用",
-                        id: "profile.应用锁"
-                    )
-
-                    Menu {
-                        ForEach(AppThemeMode.allCases, id: \.self) { mode in
-                            Button {
-                                input.themeMode = mode
-                            } label: {
-                                if input.themeMode == mode {
-                                    Label(mode.label, rabbitIcon: .checkmark)
-                                } else {
-                                    Text(mode.label)
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 10) {
-                            RabbitIcon(.display, size: 19)
-                                .foregroundStyle(RCColor.accent)
-                                .frame(width: 24)
-                            Text("外观主题")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(RCColor.textPrimary)
-                            Spacer()
-                            Text(input.themeMode.label)
-                                .font(.caption)
-                                .foregroundStyle(RCColor.textSecondary)
-                            RabbitIcon(.chevronDown, size: 13)
-                                .foregroundStyle(RCColor.textSecondary.opacity(0.7))
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 46)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("profile.外观主题")
-                }
-                .padding(6)
-                .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(RCColor.popoverStroke, lineWidth: 0.5)
-                }
-
-                VStack(spacing: 4) {
-                    if auth.isLoggedIn {
-                        splitNavRow(
-                            panel: .changePassword,
-                            icon: .security,
-                            title: "修改密码",
-                            trailing: nil,
-                            id: "profile.修改密码"
-                        )
-                    }
-                    splitNavRow(
-                        panel: .aboutDiagnostics,
-                        icon: .devices,
-                        title: "关于与版本诊断",
-                        trailing: "v\(appVersion)",
-                        id: "profile.关于"
-                    )
-                }
-                .padding(6)
-                .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(RCColor.popoverStroke, lineWidth: 0.5)
-                }
-
+            Section {
                 if auth.isLoggedIn {
                     Button(role: .destructive) {
                         showLogoutConfirm = true
                     } label: {
                         Text("退出登录")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(RCColor.danger)
-                            .frame(maxWidth: .infinity, minHeight: 46)
-                            .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(RCColor.popoverStroke, lineWidth: 0.5)
-                            }
+                            .font(.body.weight(.medium))
+                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.plain)
                     .accessibilityIdentifier("profile.退出登录")
-                    .confirmationDialog("退出当前账号？", isPresented: $showLogoutConfirm, titleVisibility: .visible) {
-                        Button("退出登录", role: .destructive) { auth.logout() }
-                        Button("取消", role: .cancel) {}
-                    } message: {
-                        Text("将断开当前会话并清除本机账号信息，不会解绑设备。")
-                    }
                 }
+            } footer: {
+                Text("RabbitControl \(ProfileView.appVersion) · Core \(CoreClient.coreVersion)")
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 6)
             }
-            .padding(14)
         }
-        .background(RCColor.bgPage)
+        .listStyle(.insetGrouped)
+        .rcGroupedPage()
+        .contentMargins(.top, 8, for: .scrollContent)
+        .confirmationDialog("退出当前账号？", isPresented: $showLogoutConfirm, titleVisibility: .visible) {
+            Button("退出登录", role: .destructive) { auth.logout() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将断开当前会话并清除本机账号信息，不会解绑设备。")
+        }
     }
 
-    private var splitAccountCard: some View {
-        let displayTitle: String = {
-            if let name = auth.session?.displayName, !name.isEmpty { return name }
-            return "RabbitControl 账户"
-        }()
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                RabbitIcon(.person, size: 22)
-                    .foregroundStyle(RCColor.accent)
-                    .frame(width: 42, height: 42)
-                    .background(RCColor.accent.opacity(0.12), in: Circle())
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(displayTitle)
-                        .font(.subheadline.weight(.semibold))
+    private var menuHeader: some View {
+        HStack(spacing: 8) {
+            if columnVisibility == .detailOnly {
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) { columnVisibility = .all }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(RCColor.textPrimary)
-                        .lineLimit(1)
-                    Text(auth.session?.email ?? "未登录")
-                        .font(.caption)
-                        .foregroundStyle(RCColor.textSecondary)
-                        .lineLimit(1)
-                        .accessibilityIdentifier("profile.phone")
+                        .frame(width: 34, height: 34)
+                        .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                Spacer(minLength: 0)
+                .buttonStyle(.plain)
+                .accessibilityLabel("展开导航侧边栏")
             }
 
-            if auth.isLoggedIn {
-                RCColor.divider.frame(height: 0.5)
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(runtime.signalRunning ? RCColor.online : RCColor.warning)
-                        .frame(width: 7, height: 7)
-                    Text(signalStatusText)
-                        .font(.caption2)
-                        .foregroundStyle(RCColor.textSecondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if let ownID = runtime.deviceID, !ownID.isEmpty {
-                        Button {
-                            UIPasteboard.general.string = ownID.replacingOccurrences(of: " ", with: "")
-                            ToastCenter.shared.show("已复制本机码")
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(AssistView.display(ownID.replacingOccurrences(of: " ", with: "")))
-                                    .font(.caption2.monospacedDigit())
-                                RabbitIcon(.clipboard, size: 12)
-                            }
-                            .foregroundStyle(RCColor.textSecondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-        }
-        .padding(14)
-        .background(RCColor.bgWindow, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(RCColor.popoverStroke, lineWidth: 0.5)
+            Text("我的")
+                .font(.title2.bold())
+                .foregroundStyle(RCColor.textPrimary)
+                .accessibilityAddTraits(.isHeader)
+
+            Spacer()
         }
     }
 
-    private func splitNavRow(
-        panel: Panel,
-        icon: RabbitIcon.Name,
-        title: String,
-        trailing: String?,
-        id: String
-    ) -> some View {
-        let active = selectedPanel == panel
+    private func menuRow(_ route: ProfileRoute) -> some View {
+        let active = selectedRoute == route
+        let summary = route.summary(localDeviceName: localDeviceName)
         return Button {
-            guard selectedPanel != panel else { return }
-            UISelectionFeedbackGenerator().selectionChanged()
-            selectedPanel = panel
+            select(route)
         } label: {
-            HStack(spacing: 10) {
-                RabbitIcon(icon, size: 19)
-                    .foregroundStyle(active ? RCColor.accent : RCColor.textSecondary)
-                    .frame(width: 24)
-                Text(title)
-                    .font(.subheadline.weight(active ? .semibold : .medium))
-                    .foregroundStyle(active ? RCColor.accent : RCColor.textPrimary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                if let trailing, !trailing.isEmpty {
-                    Text(trailing)
-                        .font(.caption)
-                        .foregroundStyle(active ? RCColor.accent.opacity(0.85) : RCColor.textSecondary)
-                        .lineLimit(1)
-                }
-            }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 46)
-            .background(
-                active ? RCColor.accent.opacity(0.12) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .contentShape(Rectangle())
+            ProfileRouteLabel(route: route, value: summary.text, valueTint: summary.tint, selected: active)
         }
-        .buttonStyle(.plain)
+        .listRowBackground(active ? RCColor.bgToolTile : RCColor.bgWindow)
         .accessibilityAddTraits(active ? .isSelected : [])
-        .accessibilityIdentifier(id)
+        .accessibilityIdentifier(route.accessibilityID)
+    }
+
+    private func select(_ route: ProfileRoute) {
+        guard selectedRoute != route else { return }
+        UISelectionFeedbackGenerator().selectionChanged()
+        selectedRoute = route
     }
 }

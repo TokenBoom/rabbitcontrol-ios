@@ -4,8 +4,9 @@ import UIKit
 /// 精密触控输入层:原始多点触控事件驱动的手势状态机。
 /// - 触控板模式:单指相对移动(非线性加速)、轻点左键、长按后滑动拖拽、二次触按拖拽、
 ///   长按原地松手或双指轻点右键、双指自然/传统惯性滚动、三指质心拖动、双指锚点捏合缩放。
-/// - 直触模式:绝对坐标精确映射(双击落点防抖吸附)、1x 快速滑动悬停移鼠、放大态快速滑动平移画布、
+/// - 直触模式:绝对坐标精确映射(双击落点防抖吸附)、1x 快速滑动悬停移鼠(可选改为单指滑动滚动)、放大态快速滑动平移画布、
 ///   长按后滑动/双击后滑动/三指滑动为左键拖拽、长按原地松手或双指轻点右键、双指就地滚轮/捏合缩放。
+/// - 两种模式通用:四指轻点不向远端发送输入,用于显示 / 收起会话工具条;外接键盘按键按下 / 抬起原样直通并支持按住连发。
 final class TouchInputUIView: UIView {
     struct TouchSample: Equatable {
         var id: Int
@@ -20,10 +21,13 @@ final class TouchInputUIView: UIView {
     }
     var sensitivity: CGFloat = 1.15
     var naturalScroll = true
+    /// 直触模式 1x 下单指滑动直接滚动页面（内容跟随手指）；关闭时为悬停移动指针。
+    var directSwipeScroll = false
     var watchOnly = false {
         didSet {
             if watchOnly {
                 cancelAll()
+                releaseHardwareKeys()
                 updateCursorVisibility(active: false)
             }
         }
@@ -111,6 +115,10 @@ final class TouchInputUIView: UIView {
     var onClick: (String) -> Void = { _ in }
     var onWheel: (Int, Bool) -> Void = { _, _ in }
     var onSpecialKey: (UInt16, [UInt16]) -> Void = { _, _ in }
+    /// 外接键盘物理按键直通：扫描码 + 按下 / 抬起（修饰键同样作为独立按键发送）。
+    var onHardwareKey: (UInt16, Bool) -> Void = { _, _ in }
+    /// 四指轻点或 ⌃⌥⌘C：显示 / 收起会话工具条。
+    var onToggleControls: () -> Void = {}
 
     private enum Phase {
         case idle
@@ -119,13 +127,16 @@ final class TouchInputUIView: UIView {
         case trackpadDrag          // 触控板内部手势按住左键拖动(长按拖/二次触按拖)
         case directPending         // 直触按下,未越过阈值
         case directHover           // 直触 1x 快速滑动悬停移鼠(或外部左键锁定时持续拖拽)
+        case directScroll          // 直触 1x 单指滑动滚动(内容跟随手指)
         case directPan             // 直触放大态(>1x)单指拖动画布平移
         case directDrag            // 直触内部手势左键拖拽(长按拖/双击后拖)
         case longPressArmed        // 长按已就绪(已震动提示):继续滑动转为左键拖拽,原地松手触发右键
         case twoFingerPending      // 双指刚落下,等待判定滚动/捏合/轻点右键
         case twoFingerScroll       // 双指滚动
         case pinchZoom             // 双指捏合缩放
+        case threeFingerPending    // 三指刚落下,尚未按下左键(等待滑动或第四指)
         case threeFingerDrag       // 三指质心拖动
+        case fourFingerTap         // 四指轻点候选(显示 / 收起工具条),不向远端发送输入
         case consumed              // 本次多指/手势序列已消费,等待全部手指抬起归零
     }
 
@@ -168,6 +179,15 @@ final class TouchInputUIView: UIView {
     private var twoDownAt: TimeInterval = 0
     private var twoMoved = false
     private var threeLastCenter = CGPoint.zero
+    private var threeStartCenter = CGPoint.zero
+    private var threeDownAt: TimeInterval = 0
+    private var fourStartCenter = CGPoint.zero
+    private var fourDownAt: TimeInterval = 0
+    private var fourMoved = false
+    /// 当前滚动手势的方向系数：双指滚动取自「自然滚动」偏好，单指滑动滚动恒为内容跟随手指。
+    private var scrollSign: CGFloat = 1
+    private var heldHardwareKeys: [UIKeyboardHIDUsage: UInt16] = [:]
+    private let keyRepeater = HardwareKeyRepeater()
 
     private var scrollAccum = CGPoint.zero
     private var scrollVelocity = CGPoint.zero
@@ -191,6 +211,10 @@ final class TouchInputUIView: UIView {
     /// 原地长按达到该阈值触发触觉与视觉就绪环：继续滑动进入左键拖拽，原地抬手触发右键。
     let longPressDelay: TimeInterval = 0.40
     let twoFingerTapDuration: TimeInterval = 0.32
+    /// 三指落下后超过该时长仍未出现第四指才按下左键，避免四指轻点的前三指被当成一次拖拽点击。
+    let threeFingerArmDelay: TimeInterval = 0.09
+    let fourFingerTapDuration: TimeInterval = 0.45
+    let fourFingerTapSlop: CGFloat = 16
     let scrollNotch: CGFloat = 30
 
     private var usesTrackpadSemantics: Bool {
@@ -205,6 +229,17 @@ final class TouchInputUIView: UIView {
         isUserInteractionEnabled = true
         backgroundColor = .clear
         setupFeedbackLayers()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(releaseHardwareKeysOnResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+    }
+
+    /// 切到后台或被系统界面打断时，系统未必送达按键抬起：主动抬起全部仍按住的物理键。
+    @objc private func releaseHardwareKeysOnResignActive() {
+        releaseHardwareKeys()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -559,13 +594,86 @@ final class TouchInputUIView: UIView {
         }
         var unhandled: Set<UIPress> = []
         for press in presses {
-            if let key = press.key, RemoteHardwareKeyMap.forward(key: key, sendTap: onSpecialKey) {
+            guard let key = press.key else {
+                unhandled.insert(press)
                 continue
             }
+            if hardwareKeyDown(usage: key.keyCode, modifiers: key.modifierFlags) { continue }
+            // 映射表之外的按键（非美式布局的专有键位）退回按字符敲击一次
+            if RemoteHardwareKeyMap.forward(key: key, sendTap: onSpecialKey) { continue }
             unhandled.insert(press)
         }
         if !unhandled.isEmpty {
             super.pressesBegan(unhandled, with: event)
+        }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let unhandled = presses.filter { press in
+            guard let key = press.key else { return true }
+            return !hardwareKeyUp(usage: key.keyCode)
+        }
+        if !unhandled.isEmpty {
+            super.pressesEnded(unhandled, with: event)
+        }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        // 切到其他 App、弹出系统界面等情况下系统会取消按键：全部抬起，避免远端按键卡住
+        releaseHardwareKeys()
+        super.pressesCancelled(presses, with: event)
+    }
+
+    override func resignFirstResponder() -> Bool {
+        releaseHardwareKeys()
+        return super.resignFirstResponder()
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        if newWindow == nil { releaseHardwareKeys() }
+        super.willMove(toWindow: newWindow)
+    }
+
+    /// 物理键按下（可单测）：按键位直通扫描码，修饰键作为独立按键保持按下，非修饰键按住约 0.4 秒后连发。
+    /// 返回 `false` 表示该键位不在映射表中。
+    @discardableResult
+    func hardwareKeyDown(usage: UIKeyboardHIDUsage, modifiers: UIKeyModifierFlags = []) -> Bool {
+        // ⌃⌥⌘C 留给本机：显示 / 收起会话工具条（工具条完全隐藏时的键盘入口）
+        if usage == .keyboardC, modifiers.isSuperset(of: [.control, .alternate, .command]) {
+            onToggleControls()
+            return true
+        }
+        guard let scancode = RemoteHardwareKeyMap.scancode(for: usage) else { return false }
+        guard heldHardwareKeys[usage] == nil else { return true }
+        heldHardwareKeys[usage] = scancode
+        onHardwareKey(scancode, true)
+        if !RemoteHardwareKeyMap.isModifier(usage) {
+            keyRepeater.begin(usage) { [weak self] in
+                guard let self, self.heldHardwareKeys[usage] != nil else { return }
+                self.onHardwareKey(scancode, true)
+            }
+        }
+        return true
+    }
+
+    /// 物理键抬起（可单测）。左右两侧同名修饰键共用扫描码，另一侧仍按住时不提前抬起。
+    @discardableResult
+    func hardwareKeyUp(usage: UIKeyboardHIDUsage) -> Bool {
+        keyRepeater.end(usage)
+        guard let scancode = heldHardwareKeys.removeValue(forKey: usage) else { return false }
+        if !heldHardwareKeys.values.contains(scancode) {
+            onHardwareKey(scancode, false)
+        }
+        return true
+    }
+
+    func releaseHardwareKeys() {
+        keyRepeater.cancel()
+        guard !heldHardwareKeys.isEmpty else { return }
+        let scancodes = Set(heldHardwareKeys.values)
+        heldHardwareKeys.removeAll()
+        for scancode in scancodes {
+            onHardwareKey(scancode, false)
         }
     }
 
@@ -582,6 +690,12 @@ final class TouchInputUIView: UIView {
         }
         let count = activeTouchPoints.count
         let now = samples[0].timestamp
+
+        if count >= 4, phase != .threeFingerDrag {
+            // 四指：仅作为显示 / 收起工具条的轻点候选，观看模式同样可用
+            beginFourFingerTap(at: now)
+            return
+        }
 
         if watchOnly {
             if count >= 2 {
@@ -603,22 +717,23 @@ final class TouchInputUIView: UIView {
         }
 
         if count >= 3 {
-            // 三指拖动:以三指质心平滑驱动左键拖拽,避免多指轮流触发时跳变
+            // 三指拖动:以三指质心平滑驱动左键拖拽,避免多指轮流触发时跳变。
+            // 左键推迟到开始滑动(或短暂停留)后才按下：四指轻点的前三指、三指误触都不会产生点击。
             cancelLongPress()
             dismissArmedRing()
             stopInertia()
             if let center = currentAllCentroid() {
                 threeLastCenter = center
                 lastMoveAt = now
-                if phase != .threeFingerDrag {
-                    phase = .threeFingerDrag
-                    if !usesTrackpadSemantics {
-                        sendMove(normalized(for: center))
+                if phase != .threeFingerDrag && phase != .threeFingerPending {
+                    if leftHeld {
+                        // 单指拖拽途中追加手指：左键保持按下，直接转为三指质心拖拽
+                        phase = .threeFingerDrag
                     } else {
-                        sendMove(cursor)
+                        phase = .threeFingerPending
+                        threeStartCenter = center
+                        threeDownAt = now
                     }
-                    pressLeft(true)
-                    lightImpact.impactOccurred()
                 }
             }
             return
@@ -626,7 +741,8 @@ final class TouchInputUIView: UIView {
 
         if count == 2 {
             // 双指:取消单指等待态,进入滚动/捏合/双指右键判定
-            let wasAlreadyMovingOneFinger = (phase == .trackpadMove || phase == .directHover || phase == .directPan)
+            let wasAlreadyMovingOneFinger = (phase == .trackpadMove || phase == .directHover
+                || phase == .directPan || phase == .directScroll)
             cancelLongPress()
             dismissArmedRing()
             stopInertia()
@@ -729,6 +845,14 @@ final class TouchInputUIView: UIView {
                     zoomPan.clampPan(in: viewportSize)
                     syncCursorPosition()
                     zoomPan.onCursorVisualUpdate?(cursor, effectiveLeftHeld, false)
+                } else if directSwipeScroll {
+                    // 单指滑动滚动:先把远端指针定位到按下位置,确保滚轮作用于手指下方的窗口,内容始终跟随手指
+                    phase = .directScroll
+                    scrollSign = 1
+                    scrollAccum = CGPoint(x: p.x - downPoint.x, y: p.y - downPoint.y)
+                    scrollVelocity = .zero
+                    sendMove(normalized(for: downPoint))
+                    emitScroll()
                 } else {
                     // 1x 未放大时快速滑动 → 平滑移动悬停光标(Hover),避免误拖桌面文件
                     phase = .directHover
@@ -770,6 +894,20 @@ final class TouchInputUIView: UIView {
             lastPoint = p
             lastMoveAt = sample.timestamp
 
+        case .threeFingerPending:
+            guard !watchOnly, count >= 3, let center = currentAllCentroid() else { return }
+            let travelled = hypot(center.x - threeStartCenter.x, center.y - threeStartCenter.y) > slop
+            guard travelled || samples[0].timestamp - threeDownAt >= threeFingerArmDelay else { return }
+            phase = .threeFingerDrag
+            if !usesTrackpadSemantics {
+                sendMove(normalized(for: threeStartCenter))
+            } else {
+                sendMove(cursor)
+            }
+            pressLeft(true)
+            lightImpact.impactOccurred()
+            fallthrough
+
         case .threeFingerDrag:
             guard !watchOnly, count >= 2, let center = currentAllCentroid() else { return }
             let now = samples[0].timestamp
@@ -789,6 +927,25 @@ final class TouchInputUIView: UIView {
             lastPoint = p
             lastMoveAt = sample.timestamp
             sendMove(normalized(for: p))
+
+        case .directScroll:
+            guard !watchOnly, let pid = primaryTouchID,
+                  let sample = samples.first(where: { $0.id == pid }) else { return }
+            let p = sample.location
+            let delta = CGPoint(x: p.x - lastPoint.x, y: p.y - lastPoint.y)
+            lastPoint = p
+            lastMoveAt = sample.timestamp
+            scrollAccum.x += delta.x
+            scrollAccum.y += delta.y
+            scrollVelocity = delta
+            emitScroll()
+
+        case .fourFingerTap:
+            // 手指陆续抬起时质心会跳变，只在四指都在屏幕上时判定是否发生了滑动
+            if count >= 4, let center = currentAllCentroid(),
+               hypot(center.x - fourStartCenter.x, center.y - fourStartCenter.y) > fourFingerTapSlop {
+                fourMoved = true
+            }
 
         case .directPan:
             guard let pid = primaryTouchID,
@@ -825,6 +982,7 @@ final class TouchInputUIView: UIView {
                 } else if !watchOnly, centerTravel > slop {
                     phase = .twoFingerScroll
                     twoMoved = true
+                    scrollSign = naturalScroll ? 1 : -1
                     scrollAccum = .zero
                     // 直触双指滚动前先将远端鼠标定位至双指起点,确保滚轮作用于手指正下方的窗口/分栏
                     if !usesTrackpadSemantics {
@@ -954,11 +1112,36 @@ final class TouchInputUIView: UIView {
             if showsVirtualCursor { updateCursorVisibility(active: true) }
             phase = remaining > 0 ? .consumed : .idle
 
+        case .directScroll:
+            isSecondTapCandidate = false
+            lastTapAt = 0
+            if remaining <= 0 {
+                startInertia()
+                primaryTouchID = nil
+                phase = .idle
+            }
+
+        case .threeFingerPending:
+            // 未开始滑动就抬起：不产生任何点击
+            if remaining < 3 {
+                phase = remaining > 0 ? .consumed : .idle
+            }
+
         case .threeFingerDrag:
             if remaining < 3 {
                 pressLeft(false)
                 if showsVirtualCursor { updateCursorVisibility(active: true) }
                 phase = remaining > 0 ? .consumed : .idle
+            }
+
+        case .fourFingerTap:
+            if remaining <= 0 {
+                if !fourMoved, endTimestamp - fourDownAt < fourFingerTapDuration {
+                    lightImpact.impactOccurred()
+                    onToggleControls()
+                }
+                primaryTouchID = nil
+                phase = .idle
             }
 
         case .twoFingerPending:
@@ -1005,6 +1188,19 @@ final class TouchInputUIView: UIView {
 
     func handleTouchesCancelled() {
         cancelAll()
+    }
+
+    private func beginFourFingerTap(at now: TimeInterval) {
+        cancelLongPress()
+        dismissArmedRing()
+        stopInertia()
+        // 更多手指落下时刷新基准质心，避免把手指数量变化误判为滑动
+        fourStartCenter = currentAllCentroid() ?? .zero
+        guard phase != .fourFingerTap else { return }
+        if leftHeld { pressLeft(false) }
+        phase = .fourFingerTap
+        fourDownAt = now
+        fourMoved = false
     }
 
     // MARK: - 内部计算与惯性滚轮
@@ -1079,7 +1275,7 @@ final class TouchInputUIView: UIView {
     private func emitScroll() {
         // 底层滚轮约定 delta > 0 为向上滚轮(页面上移看顶部)、delta < 0 为向下滚轮(页面下移看底部):
         // 自然滚动(naturalScroll=true)下双指上推(scrollAccum.y < 0)应发送负值向下浏览内容,故符号为 +1。
-        let sign: CGFloat = naturalScroll ? 1 : -1
+        let sign = scrollSign
         while abs(scrollAccum.y) >= scrollNotch {
             let notch = scrollAccum.y > 0 ? 1 : -1
             onWheel(Int(sign) * notch, false)
@@ -1118,8 +1314,117 @@ final class TouchInputUIView: UIView {
     }
 }
 
+/// 外接键盘按住连发：按下约 0.4 秒后按固定间隔重复触发，同一时刻只有最后按下的键连发。
+/// 应用失去活跃（切到后台、系统界面打断）时立即停止：后台保活期间主线程仍在运行，不能继续向远端发送按键。
+final class HardwareKeyRepeater: NSObject {
+    nonisolated static let initialDelay: TimeInterval = 0.4
+    nonisolated static let interval: TimeInterval = 0.05
+
+    private var timer: Timer?
+    private(set) var usage: UIKeyboardHIDUsage?
+
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(cancel),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+    }
+
+    func begin(_ usage: UIKeyboardHIDUsage, action: @escaping @MainActor () -> Void) {
+        cancel()
+        self.usage = usage
+        let timer = Timer(
+            fire: Date(timeIntervalSinceNow: Self.initialDelay),
+            interval: Self.interval,
+            repeats: true
+        ) { _ in
+            MainActor.assumeIsolated { action() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func end(_ usage: UIKeyboardHIDUsage) {
+        if self.usage == usage { cancel() }
+    }
+
+    @objc func cancel() {
+        timer?.invalidate()
+        timer = nil
+        usage = nil
+    }
+}
+
 /// 外接物理键盘（iPad 妙控键盘 / 蓝牙键盘）HID 键码到远端 Set-1 扫描码映射。
 enum RemoteHardwareKeyMap {
+    /// 按物理键位（与键盘布局无关）映射的 Set-1 扫描码；被控端按自己的键盘布局解释。
+    /// 右侧修饰键归并到左侧扫描码，与屏幕修饰键、组合键使用的编码保持一致。
+    static func scancode(for usage: UIKeyboardHIDUsage) -> UInt16? {
+        if let special = specialScancode(for: usage) { return special }
+        let raw = usage.rawValue
+        switch raw {
+        case UIKeyboardHIDUsage.keyboardA.rawValue...UIKeyboardHIDUsage.keyboardZ.rawValue:
+            return letterScancodes[raw - UIKeyboardHIDUsage.keyboardA.rawValue]
+        case UIKeyboardHIDUsage.keyboard1.rawValue...UIKeyboardHIDUsage.keyboard9.rawValue:
+            return UInt16(0x02 + raw - UIKeyboardHIDUsage.keyboard1.rawValue)
+        default:
+            break
+        }
+        switch usage {
+        case .keyboard0: return 0x0b
+        case .keyboardHyphen: return 0x0c
+        case .keyboardEqualSign: return 0x0d
+        case .keyboardOpenBracket: return 0x1a
+        case .keyboardCloseBracket: return 0x1b
+        case .keyboardBackslash: return 0x2b
+        case .keyboardSemicolon: return 0x27
+        case .keyboardQuote: return 0x28
+        case .keyboardGraveAccentAndTilde: return 0x29
+        case .keyboardComma: return 0x33
+        case .keyboardPeriod: return 0x34
+        case .keyboardSlash: return 0x35
+        case .keyboardCapsLock: return 0x3a
+        case .keyboardInsert: return 0xe052
+        case .keyboardLeftControl, .keyboardRightControl: return RemoteScancode.control
+        case .keyboardLeftShift, .keyboardRightShift: return RemoteScancode.shift
+        case .keyboardLeftAlt, .keyboardRightAlt: return RemoteScancode.alt
+        case .keyboardLeftGUI, .keyboardRightGUI: return RemoteScancode.meta
+        default: return nil
+        }
+    }
+
+    /// 字母键 A–Z 的 Set-1 扫描码（按 HID 用途码顺序排列）。
+    private static let letterScancodes: [UInt16] = [
+        0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+        0x31, 0x18, 0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c,
+    ]
+
+    /// 输入框聚焦（打字 / 终端直输）时按住可连发的按键：方向、删除与翻页键由我们直接转发，系统不会替它们连发；
+    /// 字符键交给系统输入法，由系统自行连发。
+    static func repeatsWhileTyping(_ usage: UIKeyboardHIDUsage) -> Bool {
+        switch usage {
+        case .keyboardLeftArrow, .keyboardRightArrow, .keyboardUpArrow, .keyboardDownArrow,
+             .keyboardDeleteOrBackspace, .keyboardDeleteForward, .keyboardPageUp, .keyboardPageDown:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 修饰键与大写锁定：保持按下但不连发。
+    static func isModifier(_ usage: UIKeyboardHIDUsage) -> Bool {
+        switch usage {
+        case .keyboardLeftControl, .keyboardRightControl, .keyboardLeftShift, .keyboardRightShift,
+             .keyboardLeftAlt, .keyboardRightAlt, .keyboardLeftGUI, .keyboardRightGUI, .keyboardCapsLock:
+            return true
+        default:
+            return false
+        }
+    }
+
     static func forward(key: UIKey, sendTap: (UInt16, [UInt16]) -> Void) -> Bool {
         var mods: [UInt16] = []
         if key.modifierFlags.contains(.command) { mods.append(0xe05b) }
@@ -1366,6 +1671,8 @@ struct TouchInputView: UIViewRepresentable {
     var zoomPan: ZoomPanState
     var watchOnly: Bool
     var trackpadOnly = false
+    /// 四指轻点或 ⌃⌥⌘C：显示 / 收起会话工具条。
+    var onToggleControls: () -> Void = {}
 
     private var prefs: InteractionPrefs { .shared }
 
@@ -1377,6 +1684,7 @@ struct TouchInputView: UIViewRepresentable {
         view.inputMode = trackpadOnly ? .trackpad : prefs.touchMode
         view.sensitivity = prefs.pointerSensitivity
         view.naturalScroll = prefs.naturalScroll
+        view.directSwipeScroll = prefs.directSwipeScroll
         view.watchOnly = watchOnly
         view.trackpadOnly = trackpadOnly
         view.externalSustainedLeftHold = session.isSustainedLeftHold
@@ -1389,5 +1697,9 @@ struct TouchInputView: UIViewRepresentable {
         view.onClick = { [weak session] button in session?.clickMouse(button) }
         view.onWheel = { [weak session] delta, horizontal in session?.sendWheel(delta: delta, horizontal: horizontal) }
         view.onSpecialKey = { [weak session] scancode, mods in session?.tapKey(scancode, modifiers: mods) }
+        view.onHardwareKey = { [weak session] scancode, pressed in
+            session?.sendHardwareKey(scancode: scancode, pressed: pressed)
+        }
+        view.onToggleControls = onToggleControls
     }
 }

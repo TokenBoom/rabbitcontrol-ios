@@ -1,898 +1,581 @@
 import SwiftUI
 import UIKit
 
+/// 控制中心导航目标：分类二级页与会话内远程工具。
+enum SessionControlRoute: Hashable {
+    case quality
+    case displays
+    case input
+    case clipboard
+    case audio
+    case security
+    case connection
+    case layout
+    case diagnostics
+    case files
+    case terminal
+    case portMapping
+    case keyboard
+    case debugLog
+
+    init?(quickTool: DeviceDetailView.QuickTool?) {
+        switch quickTool {
+        case .files: self = .files
+        case .terminal: self = .terminal
+        case .portMapping: self = .portMapping
+        case .hub, nil: return nil
+        }
+    }
+
+    var identifier: String {
+        switch self {
+        case .quality: "quality"
+        case .displays: "displays"
+        case .input: "input"
+        case .clipboard: "clipboard"
+        case .audio: "audio"
+        case .security: "security"
+        case .connection: "connection"
+        case .layout: "layout"
+        case .diagnostics: "diagnostics"
+        case .files: "files"
+        case .terminal: "terminal"
+        case .portMapping: "portMapping"
+        case .keyboard: "keyboard"
+        case .debugLog: "debugLog"
+        }
+    }
+
+    /// 会话内远程工具（iPad 检查器中切换为独立标签页）。
+    var isTool: Bool {
+        switch self {
+        case .files, .terminal, .portMapping, .keyboard: true
+        default: false
+        }
+    }
+}
+
+/// 打开控制中心的请求；`token` 递增保证重复请求同一页面也能再次导航。
+struct SessionControlRequest: Equatable {
+    var route: SessionControlRoute?
+    var token = 0
+}
+
+/// 会话控制中心：顶部状态卡 + 快捷开关 + 远程工具 + 按 画面 / 交互 / 会话 / 通用 分组的二级页。
 struct SessionControlHub: View {
     var session: SessionService
     var device: Device
     var watchOnly: Bool
-    @Binding var showMouseTools: Bool
-    var initialTool: DeviceDetailView.QuickTool? = nil
+    var startedAt: Date = .now
+    @Binding var keyboardVisible: Bool
+    var request = SessionControlRequest()
     var embeddedInInspector = false
-    var onSelectInspectorTool: ((DeviceDetailView.QuickTool) -> Void)? = nil
-    var onSelectKeyboardInspector: (() -> Void)? = nil
+    /// iPad 检查器中选择远程工具时切换到对应标签页。
+    var onSelectInspectorTool: ((SessionControlRoute) -> Void)? = nil
+    /// 底部面板进入二级页时请求展开到全屏高度。
+    var onRequestExpand: (() -> Void)? = nil
     var onSwitchConnectionMode: ((ConnectionMode) -> Void)? = nil
     var onReplayGuide: (() -> Void)? = nil
+    var onClose: () -> Void = {}
     var onExit: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @State private var prefs = PrefsStore.shared
     @State private var input = InteractionPrefs.shared
+    @State private var navPath: [SessionControlRoute] = []
     @State private var confirmExit = false
-    @State private var confirmLock = false
-    @State private var confirmRemoteUpdate = false
-    @State private var showFingerprintDetail = false
-    @State private var isExecutingRemoteOp = false
-    @State private var clipboardMessage: String?
-    @State private var navPath: [DeviceDetailView.QuickTool] = []
 
     private var effectiveWatchOnly: Bool { watchOnly || session.effectiveWatchOnly }
     private var canControl: Bool { session.isConnected && !effectiveWatchOnly }
+    private var interactive: Bool { session.isConnected || AuthService.uiTestingMock }
 
     var body: some View {
         NavigationStack(path: $navPath) {
             List {
-                statusAndQuickActionsSection
-
-                if !session.peerWatchOnly {
-                    sessionModeAndRouteSection
-                }
-
+                statusSection
+                quickToggleSection
                 if !effectiveWatchOnly {
-                    manipulationSection
-                    sessionToolsSection
+                    toolsSection
                 }
-
-                displaySection
-
-                if !effectiveWatchOnly, let display = session.display {
-                    Section {
-                        multiDisplayControls
-                        codecMenu(display: display)
-                        resolutionMenu(display: display)
-                        fpsMenu(display: display)
-                        Toggle(
-                            "静止画面无损文字锐化",
-                            isOn: Binding(
-                                get: { session.stillRefinementEnabled },
-                                set: { session.setStillRefinementEnabled($0) }
-                            )
-                        )
-                        advisoryActions(display: display)
-                    } header: {
-                        Text("显示器与视频流")
-                    } footer: {
-                        streamSectionFooter(display: display)
-                    }
-                    .disabled(!canControl || isExecutingRemoteOp)
-                }
-
-                if !effectiveWatchOnly {
-                    clipboardSection
-                }
-
-                securityAndAudioSection
+                categorySections
             }
-            .navigationTitle(effectiveWatchOnly ? "观看设置" : "会话控制")
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(.compact)
+            .rcGroupedPage()
+            .navigationTitle(effectiveWatchOnly ? "观看设置" : "控制中心")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(embeddedInInspector ? .hidden : .visible, for: .navigationBar)
-            .navigationDestination(for: DeviceDetailView.QuickTool.self) { tool in
-                switch tool {
-                case .files:
-                    FileTransferView(device: device).modifier(ConnectedTool(session: session))
-                case .terminal:
-                    TerminalView().modifier(ConnectedTool(session: session))
-                case .portMapping:
-                    PortMappingView(device: device).modifier(ConnectedTool(session: session))
-                case .hub:
-                    EmptyView()
-                }
-            }
             .toolbar {
                 if !embeddedInInspector {
                     ToolbarItem(placement: .topBarLeading) {
                         Button("结束", role: .destructive) { confirmExit = true }
+                            .tint(RCColor.danger)
                             .accessibilityLabel("结束远程协助")
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") { dismiss() }
+                        Button("完成", action: onClose)
                     }
                 }
             }
-            .confirmationDialog("升级这台被控设备？", isPresented: $confirmRemoteUpdate, titleVisibility: .visible) {
-                Button("检查并升级") { runRemoteOp { await session.triggerRemoteHostUpdate() } }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("将检查适用于「\(device.name)」的官方版本。设备安装更新后会重新启动远控服务。")
+            .navigationDestination(for: SessionControlRoute.self) { route in
+                destination(route)
             }
             .confirmationDialog("结束本次远程协助？", isPresented: $confirmExit, titleVisibility: .visible) {
                 Button("结束会话", role: .destructive, action: onExit)
+            } message: {
+                Text(prefs.lockRemoteOnDisconnect ? "结束后将自动锁定「\(device.name)」的屏幕。" : "将断开与「\(device.name)」的连接。")
             }
-            .confirmationDialog("锁定远端屏幕？", isPresented: $confirmLock, titleVisibility: .visible) {
-                Button("锁屏", role: .destructive) { session.lockRemoteScreen() }
+        }
+        .onAppear {
+            if canControl, let sid = session.sessionID {
+                ToolService.shared.start(sessionID: sid)
             }
-            .onAppear {
-                if canControl, let sid = session.sessionID {
-                    ToolService.shared.start(sessionID: sid)
-                }
-                if !effectiveWatchOnly, let initialTool, initialTool != .hub, navPath.isEmpty, isToolAllowed(initialTool) {
-                    navPath = [initialTool]
-                }
-            }
-            .onChange(of: session.toolPermissions) { _, perms in
-                if navPath.last == .files && !perms.allowFileTransfer {
-                    navPath.removeLast()
-                } else if navPath.last == .terminal && !perms.allowTerminal {
-                    navPath.removeLast()
-                } else if navPath.last == .portMapping && !perms.allowPortMap {
-                    navPath.removeLast()
-                }
+            open(request.route)
+        }
+        .onChange(of: request) { _, newValue in
+            open(newValue.route)
+        }
+        .onChange(of: navPath.count) { oldCount, newCount in
+            if newCount > oldCount { onRequestExpand?() }
+        }
+        .onChange(of: session.toolPermissions) { _, _ in
+            if let last = navPath.last, last.isTool, !isAllowed(last) {
+                navPath.removeLast()
             }
         }
     }
 
-    // MARK: - 状态、安全盾与顶部快捷磁贴
-
-    private var statusAndQuickActionsSection: some View {
-        Section {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 12) {
-                    RabbitIcon(device.kind == .mac ? .computer : .desktopPC, size: 20)
-                        .foregroundStyle(RCColor.accent)
-                        .frame(width: 38, height: 38)
-                        .background(RCColor.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(device.name)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                            if session.mutuallyAuthenticated == true {
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.16)) {
-                                        showFingerprintDetail.toggle()
-                                    }
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        RabbitIcon(.security, size: 11)
-                                        Text("mTLS 已加密")
-                                    }
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(RCColor.online)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(RCColor.online.opacity(0.12), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("hub.securityShield")
-                            }
-                            if session.hostScreenLocked {
-                                Text("远端锁屏")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(RCColor.warning)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(RCColor.warning.opacity(0.14), in: Capsule())
-                            }
-                        }
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(session.isConnected ? RCColor.online : RCColor.warning)
-                                .frame(width: 7, height: 7)
-                            Text("\(session.state.displayText) · \(effectiveWatchOnly ? "仅查看模式" : input.touchMode.label)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer()
-                }
-
-                if showFingerprintDetail {
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 6) {
-                            Text("安全盾连接摘要")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(RCColor.textPrimary)
-                            if let transportBadge = SessionService.formatTransportBadge(session.activeTransport, forSecurityShield: true) {
-                                let isDirect = SessionService.isDirectTransport(session.activeTransport)
-                                Text(transportBadge)
-                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(isDirect ? RCColor.online : RCColor.accent)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(
-                                        (isDirect ? RCColor.online : RCColor.accent).opacity(0.14),
-                                        in: Capsule()
-                                    )
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        if let ip = session.localIP { LabeledContent("本机出口 IP", value: ip) }
-                        if let ip = session.remoteIP { LabeledContent("连接对端 IP", value: ip) }
-                        if let backend = session.display?.captureBackend { LabeledContent("屏幕采集", value: backend) }
-                        if let hardware = session.display?.encoderHardware {
-                            LabeledContent("视频编码", value: hardware ? "硬件编码" : "软件编码")
-                        }
-                        if let fp = session.peerCertFingerprint, !fp.isEmpty {
-                            HStack(alignment: .top, spacing: 6) {
-                                Text("对端证书指纹 (SHA-256)：\(fp)")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(RCColor.textSecondary)
-                                    .textSelection(.enabled)
-                                Spacer(minLength: 4)
-                                Button("复制") {
-                                    UIPasteboard.general.string = fp
-                                    ToastCenter.shared.show("已复制对端证书指纹")
-                                }
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(RCColor.accent)
-                                .buttonStyle(.plain)
-                            }
-                        } else {
-                            Text("端到端 QUIC / mTLS 通道已激活")
-                                .font(.caption2)
-                                .foregroundStyle(RCColor.textSecondary)
-                        }
-                        Text("防窥状态：\(session.privacyState?.enabled == true ? "已开启" : "未开启") · 被控静音：\(session.hostMuteState?.muted == true ? "已静音" : "正常") · 断开锁屏：\(prefs.lockRemoteOnDisconnect ? "开启" : "关闭")")
-                            .font(.caption2)
-                            .foregroundStyle(RCColor.textSecondary)
-                    }
-                    .padding(10)
-                    .background(RCColor.bgPage, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .transition(.opacity)
-                }
+    private func open(_ route: SessionControlRoute?) {
+        guard let route else { return }
+        if route.isTool {
+            guard !effectiveWatchOnly, isAllowed(route) else { return }
+            if let onSelectInspectorTool {
+                onSelectInspectorTool(route)
+                return
             }
-            .padding(.vertical, 2)
-
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: effectiveWatchOnly ? 2 : 4), spacing: 8) {
-                if !effectiveWatchOnly {
-                    quickTile(
-                        title: input.touchMode == .trackpad ? "触控板" : "直点触控",
-                        icon: input.touchMode == .trackpad ? .mouse : .cursor,
-                        active: input.touchMode == .trackpad,
-                        enabled: true
-                    ) {
-                        UISelectionFeedbackGenerator().selectionChanged()
-                        input.touchMode = input.touchMode == .trackpad ? .directTouch : .trackpad
-                    }
-                }
-
-                quickTile(
-                    title: session.audioMuted ? "已静音" : "远端声音",
-                    icon: .speaker,
-                    active: !session.audioMuted && session.isConnected,
-                    enabled: session.isConnected
-                ) {
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    session.setAudioMuted(!session.audioMuted)
-                }
-
-                quickTile(
-                    title: "连接统计",
-                    icon: .display,
-                    active: prefs.showHUD,
-                    enabled: true
-                ) {
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    prefs.showHUD.toggle()
-                }
-
-                if !effectiveWatchOnly {
-                    quickTile(
-                        title: "刷新画面",
-                        icon: .restart,
-                        active: false,
-                        enabled: canControl
-                    ) {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        if session.requestIDR() {
-                            ToastCenter.shared.show("已请求重同步视频流")
-                        }
-                    }
-                }
-            }
-            .padding(.vertical, 4)
-            .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 10, trailing: 14))
-        } header: {
-            Text(effectiveWatchOnly ? "仅查看设备" : "快捷控制")
+        }
+        if navPath.last != route {
+            navPath = [route]
         }
     }
 
-    private var sessionModeAndRouteSection: some View {
-        Section {
-            if watchOnly == false {
-                Toggle(
-                    isOn: Binding(
-                        get: { session.localWatchOnly },
-                        set: { session.setWatchOnly($0) }
-                    )
-                ) {
-                    Label("观看模式（只看不发键鼠操作）", rabbitIcon: .eye)
-                }
-                .accessibilityIdentifier("hub.watchOnlyToggle")
-            }
-
-            if let onSwitchConnectionMode {
-                Picker(
-                    selection: Binding(
-                        get: { prefs.connectionMode },
-                        set: { newMode in
-                            guard newMode != prefs.connectionMode else { return }
-                            onSwitchConnectionMode(newMode)
-                            dismiss()
-                        }
-                    )
-                ) {
-                    ForEach(ConnectionMode.allCases) { item in
-                        Text(item.label).tag(item).disabled(!item.isSupportedByCore)
-                    }
-                } label: {
-                    Label("连接路由模式", rabbitIcon: .server)
-                }
-                .accessibilityIdentifier("hub.connectionMode")
-            }
-        } footer: {
-            if onSwitchConnectionMode != nil {
-                Text("切换连接模式后将平滑重建链路并应用新的路由策略。")
-            }
-        }
-    }
-
-    private func quickTile(
-        title: String,
-        icon: RabbitIcon.Name,
-        active: Bool,
-        enabled: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            VStack(spacing: 6) {
-                RabbitIcon(icon, size: 18)
-                    .foregroundStyle(active ? RCColor.accent : RCColor.textPrimary)
-                Text(title)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(active ? RCColor.accent : RCColor.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-            }
-            .frame(maxWidth: .infinity, minHeight: 58)
-            .background(
-                active ? RCColor.accent.opacity(0.12) : Color.secondary.opacity(0.08),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(active ? RCColor.accent.opacity(0.35) : .clear, lineWidth: 1)
-            }
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.45)
-    }
-
-    // MARK: - 多显示器与虚拟屏控制（§5.3）
-
-    @ViewBuilder
-    private var multiDisplayControls: some View {
-        if let displaysState = session.displaysState, let active = displaysState.activeDisplay {
-            if displaysState.displays.count > 1 {
-                Menu {
-                    ForEach(displaysState.displays) { disp in
-                        Button {
-                            runRemoteOp { await session.switchRemoteDisplay(id: disp.id) }
-                        } label: {
-                            let tag = disp.isVirtual ? " · 虚拟屏" : (disp.isMain ? " · 主屏" : "")
-                            let title = "\(disp.name) (\(disp.width)×\(disp.height))\(tag)"
-                            if disp.id == active.id {
-                                Label(title, rabbitIcon: .checkmark)
-                            } else {
-                                Text(title)
-                            }
-                        }
-                    }
-                } label: {
-                    Label("当前屏幕：\(active.name)（共 \(displaysState.displays.count) 屏）", rabbitIcon: .display)
-                }
-                .accessibilityIdentifier("session.displaySwitcher")
-            } else {
-                LabeledContent {
-                    Text(active.isVirtual ? "\(active.name) · 虚拟屏" : active.name)
-                        .foregroundStyle(.secondary)
-                } label: {
-                    Label("当前显示器", rabbitIcon: .display)
-                }
-            }
-
-            Menu {
-                Button("新建 1920 × 1080 (HiDPI 虚拟屏)") {
-                    runRemoteOp { await session.createRemoteVirtualDisplay(width: 1920, height: 1080, hidpi: true) }
-                }
-                Button("新建 2560 × 1440 (2K HiDPI 虚拟屏)") {
-                    runRemoteOp { await session.createRemoteVirtualDisplay(width: 2560, height: 1440, hidpi: true) }
-                }
-                if active.isVirtual {
-                    Divider()
-                    Button("销毁当前虚拟显示器", role: .destructive) {
-                        runRemoteOp { await session.removeRemoteVirtualDisplay(id: active.id) }
-                    }
-                }
-            } label: {
-                Label("虚拟显示器管理", rabbitIcon: .plus)
-            }
-            .accessibilityIdentifier("session.virtualDisplayMenu")
-        }
-    }
-
-    private func runRemoteOp(_ op: @escaping () async -> RCUiError?) {
-        guard !isExecutingRemoteOp else { return }
-        isExecutingRemoteOp = true
-        Task {
-            defer { isExecutingRemoteOp = false }
-            if let err = await op() {
-                RCErrorCenter.shared.present(err)
-            }
-        }
-    }
-
-    // MARK: - 操控与会话内工具
-
-    private var manipulationSection: some View {
-        Section {
-            Picker(selection: $input.touchMode) {
-                ForEach(TouchInputMode.allCases, id: \.self) { Text($0.label).tag($0) }
-            } label: {
-                Label("触控模式", rabbitIcon: .cursor)
-            }
-
-            if input.touchMode == .trackpad {
-                HStack {
-                    Label("指针灵敏度", rabbitIcon: .mouse)
-                    Slider(value: $input.pointerSensitivity, in: 0.5...2.5, step: 0.05)
-                    Text(String(format: "%.2fx", input.pointerSensitivity))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Toggle(isOn: $input.naturalScroll) {
-                Label("自然滚动方向", rabbitIcon: .arrowDown)
-            }
-            Toggle(isOn: $showMouseTools) {
-                Label("在桌面上显示鼠标工具", rabbitIcon: .mouse)
-            }
-
-            if let onReplayGuide {
-                Button(action: onReplayGuide) {
-                    Label("查看手势操作指南", rabbitIcon: .watchScreen)
-                }
-                .accessibilityIdentifier("hub.replayGuide")
-            }
-        } header: {
-            Text("操控")
-        } footer: {
-            Text(canControl ? "轻点左键，长按后滑动或轻点后再次触按滑动可拖拽窗口与选区；长按原地松手或双指轻点触发右键，双指滚动，捏合缩放。" : "连接成功后可使用操控与远程工具。")
-        }
-    }
-
-    private func isToolAllowed(_ tool: DeviceDetailView.QuickTool) -> Bool {
-        switch tool {
+    private func isAllowed(_ route: SessionControlRoute) -> Bool {
+        switch route {
         case .files: session.toolPermissions.allowFileTransfer
         case .terminal: session.toolPermissions.allowTerminal
         case .portMapping: session.toolPermissions.allowPortMap
-        case .hub: true
+        default: true
         }
     }
 
-    private var sessionToolsSection: some View {
-        Section("会话工具") {
-            if let onSelectKeyboardInspector {
-                Button(action: onSelectKeyboardInspector) {
-                    HStack {
-                        Label("远程键盘与系统组合键", rabbitIcon: .keyboard)
+    // MARK: - 状态卡
+
+    private var statusSection: some View {
+        Section {
+            HStack(spacing: 12) {
+                RCIconTile(icon: device.kind.icon, tint: RCColor.accent, size: 44, filled: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(device.name)
+                            .font(.headline)
                             .foregroundStyle(RCColor.textPrimary)
-                        Spacer()
-                        RabbitIcon(.chevronRight, size: 14)
-                            .foregroundStyle(RCColor.textDisabled)
+                            .lineLimit(1)
+                        if session.mutuallyAuthenticated == true {
+                            securityBadge
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(stateColor)
+                            .frame(width: 7, height: 7)
+                        Text(statusLine)
+                            .font(.caption)
+                            .foregroundStyle(RCColor.textSecondary)
+                            .lineLimit(1)
                     }
                 }
-            } else {
-                NavigationLink {
-                    RemoteKeyboard(session: session, deviceKind: device.kind).modifier(ConnectedTool(session: session))
-                } label: {
-                    Label("远程键盘与系统组合键", rabbitIcon: .keyboard)
+                .layoutPriority(1)
+                Spacer(minLength: 4)
+                if session.isConnected {
+                    TimelineView(.periodic(from: startedAt, by: 1)) { clock in
+                        Text(Self.elapsedText(from: startedAt, to: clock.date))
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .foregroundStyle(RCColor.textSecondary)
+                    }
+                    .accessibilityLabel("会话时长")
                 }
             }
-            toolRow(tool: .files, title: "文件传输", icon: .fileTransfer, allowed: session.toolPermissions.allowFileTransfer)
-            toolRow(tool: .terminal, title: "远程终端", icon: .terminal, allowed: session.toolPermissions.allowTerminal)
-            toolRow(tool: .portMapping, title: "端口映射", icon: .portMap, allowed: session.toolPermissions.allowPortMap)
+            .padding(.vertical, 4)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("hub.status")
+
+            if !statusChips.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(statusChips, id: \.text) { chip in
+                        RCStatusChip(text: chip.text, tone: chip.tone)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
         }
-        .disabled(!canControl)
     }
 
-    @ViewBuilder
-    private func toolRow(
-        tool: DeviceDetailView.QuickTool,
-        title: String,
-        icon: RabbitIcon.Name,
-        allowed: Bool
-    ) -> some View {
-        if allowed {
+    private var securityBadge: some View {
+        Button {
+            navPath = [.security]
+        } label: {
+            HStack(spacing: 3) {
+                RabbitIcon(.security, size: 11)
+                Text("已加密")
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(RCColor.online)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(RCColor.online.opacity(0.12), in: Capsule())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("端到端加密已验证，查看安全详情")
+        .accessibilityIdentifier("hub.securityShield")
+    }
+
+    private var stateColor: Color {
+        if session.isConnected { return RCColor.online }
+        if case .ended = session.state { return RCColor.danger }
+        return RCColor.warning
+    }
+
+    private var statusLine: String {
+        guard session.isConnected else {
+            return AuthService.uiTestingMock ? "会话预览" : session.state.displayText
+        }
+        let route = SessionHUD.resolvedTransportLabel(from: session.hud, fallbackTransport: session.activeTransport)
+        let signal = SessionSignalSnapshot(hud: session.hud)
+        return ["已连接", route == "—" ? nil : route, signal.rttMs == nil ? nil : signal.latencyText]
+            .compactMap { $0 }
+            .joined(separator: " · ")
+    }
+
+    private var statusChips: [(text: String, tone: RCStatusChip.Tone)] {
+        var chips: [(String, RCStatusChip.Tone)] = []
+        if session.peerWatchOnly {
+            chips.append(("对方仅允许观看", .accent))
+        } else if effectiveWatchOnly {
+            chips.append(("观看模式", .accent))
+        }
+        if session.hostScreenLocked { chips.append(("远端已锁屏", .warning)) }
+        if session.privacyState?.enabled == true { chips.append(("防窥已开启", .positive)) }
+        if session.isDragLocked { chips.append(("左键拖拽中", .accent)) }
+        return chips.map { (text: $0.0, tone: $0.1) }
+    }
+
+    static func elapsedText(from start: Date, to now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(start)))
+        return String(format: "%02d:%02d:%02d", seconds / 3600, (seconds % 3600) / 60, seconds % 60)
+    }
+
+    // MARK: - 快捷开关
+
+    private var quickToggleSection: some View {
+        Section {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4), spacing: 14) {
+                if effectiveWatchOnly {
+                    audioToggle
+                    hudToggle
+                    refreshToggle
+                    if canSwitchWatchMode { watchToggle }
+                } else {
+                    QuickToggleTile(
+                        title: "触控板",
+                        state: input.touchMode == .trackpad ? "已开启" : "直点触控",
+                        icon: input.touchMode == .trackpad ? .mouse : .cursor,
+                        active: input.touchMode == .trackpad,
+                        identifier: "hub.toggle.trackpad"
+                    ) {
+                        input.touchMode = input.touchMode == .trackpad ? .directTouch : .trackpad
+                    }
+                    QuickToggleTile(
+                        title: "键盘",
+                        state: keyboardVisible ? "已显示" : "已隐藏",
+                        icon: .keyboard,
+                        active: keyboardVisible,
+                        enabled: interactive,
+                        identifier: "hub.toggle.keyboard"
+                    ) {
+                        keyboardVisible.toggle()
+                    }
+                    QuickToggleTile(
+                        title: "鼠标工具",
+                        state: input.mousePaletteVisible ? "已显示" : "已隐藏",
+                        icon: .cursor,
+                        active: input.mousePaletteVisible,
+                        identifier: "hub.toggle.mousePalette"
+                    ) {
+                        withAnimation(.snappy(duration: 0.2)) { input.mousePaletteVisible.toggle() }
+                    }
+                    watchToggle
+                    audioToggle
+                    QuickToggleTile(
+                        title: "剪贴板",
+                        state: session.clipboardEnabled ? "同步中" : "未同步",
+                        icon: .clipboard,
+                        active: session.clipboardEnabled,
+                        enabled: canControl,
+                        identifier: "hub.toggle.clipboard"
+                    ) {
+                        session.setClipboardEnabled(!session.clipboardEnabled)
+                    }
+                    hudToggle
+                    refreshToggle
+                }
+            }
+            .padding(.vertical, 6)
+        } header: {
+            Text("快捷开关")
+        }
+    }
+
+    private var canSwitchWatchMode: Bool { !watchOnly && !session.peerWatchOnly }
+
+    private var watchToggle: some View {
+        QuickToggleTile(
+            title: "观看模式",
+            state: session.localWatchOnly ? "只看不控" : "已关闭",
+            icon: .eye,
+            active: session.localWatchOnly,
+            enabled: session.isConnected,
+            identifier: "hub.toggle.watch"
+        ) {
+            session.setWatchOnly(!session.localWatchOnly)
+            ToastCenter.shared.show(session.localWatchOnly ? "已进入观看模式，不再发送键鼠操作" : "已恢复远程控制")
+        }
+    }
+
+    private var audioToggle: some View {
+        QuickToggleTile(
+            title: "远端声音",
+            state: session.audioMuted ? "已静音" : "播放中",
+            icon: .speaker,
+            active: !session.audioMuted && session.isConnected,
+            enabled: session.isConnected,
+            identifier: "hub.toggle.audio"
+        ) {
+            session.setAudioMuted(!session.audioMuted)
+        }
+    }
+
+    private var hudToggle: some View {
+        QuickToggleTile(
+            title: "网络统计",
+            state: prefs.showHUD ? "显示中" : "已隐藏",
+            icon: .info,
+            active: prefs.showHUD,
+            identifier: "hub.toggle.hud"
+        ) {
+            prefs.showHUD.toggle()
+        }
+    }
+
+    private var refreshToggle: some View {
+        QuickToggleTile(
+            title: "刷新画面",
+            state: "重新同步",
+            icon: .restart,
+            active: false,
+            enabled: session.isConnected,
+            identifier: "hub.toggle.refresh"
+        ) {
+            if session.requestIDR() {
+                ToastCenter.shared.show("已请求刷新画面")
+            }
+        }
+    }
+
+    // MARK: - 远程工具
+
+    private var toolsSection: some View {
+        Section {
+            HStack(alignment: .top, spacing: 4) {
+                toolTile(.files, title: "文件传输", icon: .fileTransfer, tint: RCTint.blue)
+                toolTile(.terminal, title: "远程终端", icon: .terminal, tint: RCTint.indigo)
+                toolTile(.portMapping, title: "端口映射", icon: .portMap, tint: RCTint.teal)
+                toolTile(.keyboard, title: "远程键盘", icon: .keyboard, tint: RCTint.purple)
+            }
+            .padding(.vertical, 6)
+        } header: {
+            Text("远程工具")
+        }
+    }
+
+    private func toolTile(_ route: SessionControlRoute, title: String, icon: RabbitIcon.Name, tint: Color) -> some View {
+        let allowed = isAllowed(route)
+        let enabled = canControl || AuthService.uiTestingMock
+        return Button {
+            guard allowed else {
+                RCErrorCenter.shared.present(CoreClient.resolveUiError(code: RCErrorCodes.toolForbidden))
+                return
+            }
             if let onSelectInspectorTool {
-                Button {
-                    onSelectInspectorTool(tool)
-                } label: {
-                    HStack {
-                        Label(title, rabbitIcon: icon)
-                            .foregroundStyle(RCColor.textPrimary)
-                        Spacer()
-                        RabbitIcon(.chevronRight, size: 14)
-                            .foregroundStyle(RCColor.textDisabled)
-                    }
-                }
+                onSelectInspectorTool(route)
             } else {
-                NavigationLink(value: tool) {
-                    Label(title, rabbitIcon: icon)
-                }
+                navPath.append(route)
             }
-        } else {
-            Button {
-                let uiErr = CoreClient.resolveUiError(code: RCErrorCodes.toolForbidden)
-                RCErrorCenter.shared.present(uiErr)
-            } label: {
-                HStack {
-                    Label(title, rabbitIcon: icon)
-                        .foregroundStyle(RCColor.textDisabled)
-                    Spacer()
+        } label: {
+            VStack(spacing: 6) {
+                RCIconTile(icon: icon, tint: allowed ? tint : RCTint.slate, size: 44, filled: allowed)
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(allowed ? RCColor.textPrimary : RCColor.textSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                if !allowed {
                     Text("对方已禁用")
-                        .font(.caption)
+                        .font(.caption2)
                         .foregroundStyle(RCColor.textSecondary)
                 }
             }
-            .accessibilityIdentifier("hub.toolDisabled.\(tool.rawValue)")
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.borderless)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.45)
+        .accessibilityLabel(title)
+        .accessibilityValue(allowed ? "" : "对方已禁用")
+        .accessibilityIdentifier(allowed ? "hub.tool.\(route.identifier)" : "hub.toolDisabled.\(route.identifier)")
     }
 
-    // MARK: - 显示、剪贴板与安全
+    // MARK: - 分类二级页
 
-    private var displaySection: some View {
-        Section {
-            if UIDevice.current.userInterfaceIdiom != .pad {
-                Picker(selection: $input.orientation) {
-                    ForEach(SessionOrientation.allCases, id: \.self) { Text($0.label).tag($0) }
-                } label: {
-                    Label("屏幕方向", rabbitIcon: .display)
-                }
-
-                if !effectiveWatchOnly {
-                    Picker(selection: $input.portraitLayout) {
-                        ForEach(PortraitLayout.allCases, id: \.self) { Text($0.label).tag($0) }
-                    } label: {
-                        Label("竖屏布局", rabbitIcon: .display)
-                    }
+    @ViewBuilder private var categorySections: some View {
+        if !effectiveWatchOnly {
+            Section("画面") {
+                categoryRow(.quality, icon: .display, tint: RCTint.blue, title: "画质与分辨率", value: qualitySummary)
+                if session.displaysState != nil {
+                    categoryRow(.displays, icon: .computer, tint: RCTint.indigo, title: "显示器", value: displaySummary)
                 }
             }
-
-            Toggle("控制栏停靠在左侧", isOn: $input.controlsLeading)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("控制栏不透明度")
-                    Spacer()
-                    Text("\(Int(input.hudAlpha * 100))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                Slider(value: $input.hudAlpha, in: 0.35...1)
-                    .accessibilityLabel("控制栏不透明度")
+            Section("交互") {
+                categoryRow(.input, icon: .mouse, tint: RCTint.purple, title: "操控与输入", value: inputSummary)
+                categoryRow(.clipboard, icon: .clipboard, tint: RCTint.teal, title: "剪贴板", value: session.clipboardEnabled ? "同步中" : "未开启")
             }
-
-            Toggle("显示连接统计", isOn: $prefs.showHUD)
-
-            if !effectiveWatchOnly {
-                Picker("画质档位", selection: $prefs.qualityPreset) {
-                    ForEach(PrefsStore.QualityPreset.allCases) { Text($0.pickerLabel).tag($0) }
-                }
-                .onChange(of: prefs.qualityPreset) { _, newPreset in
-                    if canControl { session.applyQualityPreset(newPreset) }
-                }
-                .disabled(!canControl)
-            }
-        } header: {
-            Text("显示与布局")
-        } footer: {
-            Text(effectiveWatchOnly ? "观看模式仅支持缩放和平移查看，不发送任何输入或工具指令。" : "顶部悬浮胶囊也支持左右横滑直接切换停靠边。")
         }
-    }
-
-    private var clipboardSection: some View {
-        Section {
-            Toggle(isOn: Binding(get: { session.clipboardEnabled }, set: {
-                session.setClipboardEnabled($0)
-                clipboardMessage = nil
-            })) {
-                Label("本次会话交换文本", rabbitIcon: .clipboard)
+        Section("会话") {
+            categoryRow(.audio, icon: .speaker, tint: RCTint.pink, title: "声音", value: audioSummary)
+            categoryRow(.security, icon: .security, tint: RCTint.green, title: "安全与隐私", value: securitySummary)
+            if !session.peerWatchOnly {
+                categoryRow(.connection, icon: .server, tint: RCTint.orange, title: "连接与网络", value: connectionSummary)
             }
-            if session.clipboardEnabled {
-                PasteButton(payloadType: String.self) { items in
-                    guard let text = items.first else { return }
-                    clipboardMessage = session.sendClipboard(text)
-                        ? "文本已发送至远端剪贴板。"
-                        : "未发送：请稍后重试，文本不能超过 65535 字节。"
-                }
-                .accessibilityLabel("粘贴并发送到 Mac")
-
-                Button("复制远端最近共享的文本") {
-                    if let text = session.receivedText {
-                        UIPasteboard.general.setItems([["public.utf8-plain-text": text]], options: [.localOnly: true])
-                        clipboardMessage = "已复制到本机剪贴板。"
-                    }
-                }
-                .disabled(session.receivedText == nil)
-
-                if let clipboardMessage {
-                    Text(clipboardMessage).font(.footnote).foregroundStyle(.secondary)
-                }
-            }
-        } header: {
-            Text("文本剪贴板")
-        } footer: {
-            Text("仅在你主动点击粘贴时发送；收到的文本不会自动覆盖本机剪贴板。")
         }
-        .disabled(!canControl)
-    }
-
-    private var securityAndAudioSection: some View {
-        Section("音频、防窥与远端维护") {
-            Toggle(isOn: Binding(get: { session.audioMuted }, set: { session.setAudioMuted($0) })) {
-                Label("静音本机播放的远端声音", rabbitIcon: .speaker)
-            }
-            .disabled(!session.isConnected)
-
-            if let hostMute = session.hostMuteState, hostMute.supported, !effectiveWatchOnly {
-                Toggle(
-                    isOn: Binding(
-                        get: { hostMute.muted },
-                        set: { newMuted in runRemoteOp { await session.setRemoteHostMute(newMuted) } }
-                    )
-                ) {
-                    Label("被控端本机静音运行", rabbitIcon: .speaker)
+        Section("通用") {
+            categoryRow(.layout, icon: .appearance, tint: RCTint.slate, title: "界面与布局", value: "工具条\(input.toolbarDock.label)")
+            categoryRow(.diagnostics, icon: .info, tint: RCTint.red, title: "诊断与维护", value: diagnosticsSummary)
+            if let onReplayGuide {
+                Button(action: onReplayGuide) {
+                    RCSettingsLabel(icon: .watchScreen, tint: RCTint.blue, title: "手势操作指南")
                 }
-                .disabled(!canControl || isExecutingRemoteOp)
-            } else if let hostMute = session.hostMuteState, hostMute.supported {
-                LabeledContent {
-                    Text(hostMute.muted ? "已静音" : "正常外放").foregroundStyle(.secondary)
-                } label: {
-                    Label("远端本机扬声器", rabbitIcon: .speaker)
-                }
-            }
-
-            if let privacy = session.privacyState, privacy.supported, !effectiveWatchOnly {
-                let currentMode = privacy.mode ?? (privacy.enabled ? "black" : "off")
-                Menu {
-                    Button {
-                        runRemoteOp { await session.setRemotePrivacyMode("off") }
-                    } label: {
-                        if currentMode == "off" || !privacy.enabled {
-                            Label("关闭防窥屏", rabbitIcon: .checkmark)
-                        } else { Text("关闭防窥屏") }
-                    }
-                    Button {
-                        runRemoteOp { await session.setRemotePrivacyMode("black") }
-                    } label: {
-                        if privacy.enabled && currentMode == "black" {
-                            Label("黑屏防窥模式", rabbitIcon: .checkmark)
-                        } else { Text("黑屏防窥模式") }
-                    }
-                    Button {
-                        runRemoteOp { await session.setRemotePrivacyMode("privacy") }
-                    } label: {
-                        if privacy.enabled && currentMode == "privacy" {
-                            Label("隐私屏保幕布", rabbitIcon: .checkmark)
-                        } else { Text("隐私屏保幕布") }
-                    }
-                } label: {
-                    Label("远端防窥模式：\(privacy.enabled ? (currentMode == "privacy" ? "隐私屏保" : "黑屏防窥") : "未开启")", rabbitIcon: .eyeOff)
-                }
-                .disabled(!canControl || isExecutingRemoteOp)
-            } else if let privacy = session.privacyState, privacy.supported {
-                LabeledContent {
-                    Text(privacy.enabled ? "已开启" : "未开启")
-                        .foregroundStyle(privacy.enabled ? RCColor.online : .secondary)
-                } label: {
-                    Label("远端防窥屏", rabbitIcon: .eyeOff)
-                }
-            }
-
-            if let hostInfo = session.hostInfo {
-                LabeledContent {
-                    let osPart = hostInfo.os.isEmpty ? "" : " · \(hostInfo.os)"
-                    Text("v\(hostInfo.version)\(osPart)")
-                        .font(.footnote.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                } label: {
-                    Label("远端核心版本", rabbitIcon: .computer)
-                }
-
-                if hostInfo.isOwnerSession && hostInfo.updateCapable && !effectiveWatchOnly {
-                    if let progress = session.remoteUpdateStatus, progress.isInProgress {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text("正在升级被控端：\(progress.message ?? progress.stage)")
-                                    .font(.caption)
-                                Spacer()
-                                if let pct = progress.progressPct {
-                                    Text("\(pct)%").font(.caption.monospacedDigit())
-                                }
-                            }
-                            if let pct = progress.progressPct {
-                                ProgressView(value: Double(pct), total: 100)
-                            }
-                            Button("取消远程升级", role: .destructive) {
-                                runRemoteOp { await session.cancelRemoteHostUpdate() }
-                            }
-                            .font(.caption)
-                        }
-                    } else {
-                        if let progress = session.remoteUpdateStatus, let message = progress.error ?? progress.message {
-                            Text(message).font(.caption)
-                        }
-                        Button {
-                            confirmRemoteUpdate = true
-                        } label: {
-                            Label("检查被控端更新", rabbitIcon: .download)
-                        }
-                        .disabled(!canControl || isExecutingRemoteOp)
-                    }
-                }
-            }
-
-            if !effectiveWatchOnly {
-                Toggle("结束会话时自动锁定远端屏幕", isOn: $prefs.lockRemoteOnDisconnect)
-                    .disabled(!canControl)
-
-                Button(role: .destructive) {
-                    confirmLock = true
-                } label: {
-                    Label("立即锁定远端屏幕", rabbitIcon: .security)
-                }
-                .disabled(!canControl)
-            }
-
-            Toggle(
-                isOn: Binding(
-                    get: { DebugLogStore.shared.isEnabled },
-                    set: { DebugLogStore.shared.setEnabled($0) }
-                )
-            ) {
-                Label("调试日志输出（1 秒帧级对账）", rabbitIcon: .file)
-            }
-            .accessibilityIdentifier("hub.debugLog")
-
-            NavigationLink {
-                DebugLogViewerView()
-            } label: {
-                Label("查看与导出调试日志", rabbitIcon: .download)
-            }
-            .accessibilityIdentifier("hub.debugLogViewer")
-        }
-    }
-
-    @ViewBuilder
-    private func advisoryActions(display: SessionService.DisplayConfig) -> some View {
-        if let advisory = display.advisory, advisory.level != "optimal" {
-            if advisory.canEnableHevc, display.canUseHevc, (display.codec ?? .h264) != .hevc {
-                Button {
-                    session.setCodec(.hevc)
-                } label: {
-                    Label("启用 H.265 优化高刷画质", rabbitIcon: .checkmark)
-                }
-            }
-            if let rw = advisory.recommendedWidth,
-               let rh = advisory.recommendedHeight,
-               (rw != display.width || rh != display.height),
-               display.presets.contains(where: { $0.width == rw && $0.height == rh }) {
-                Button {
-                    session.setStream(width: rw, height: rh)
-                } label: {
-                    Label("采用推荐分辨率（\(rw) × \(rh)）", rabbitIcon: .display)
-                }
+                .accessibilityIdentifier("hub.replayGuide")
             }
         }
     }
 
-    @ViewBuilder
-    private func streamSectionFooter(display: SessionService.DisplayConfig) -> some View {
-        if let err = session.virtualDisplayError, !err.isEmpty {
-            Text("虚拟显示器异常：\(err)")
-                .foregroundStyle(RCColor.warning)
-        } else if let hint = display.adaptiveHint ?? display.advisory?.localizedHint {
-            Text(hint)
-        } else if display.canUseAv1, (display.codec ?? .h264) != .av1 {
-            Text("当前两端均支持 AV1 硬件编解码，切换后可在更低带宽下获得更清晰的桌面文字表现。")
-        } else if display.canUseHevc, (display.codec ?? .h264) == .h264 {
-            Text("当前两端均支持 H.265，切换后可降低同画质码率并解锁更高清的 HiDPI 分辨率预设。")
+    private func categoryRow(
+        _ route: SessionControlRoute,
+        icon: RabbitIcon.Name,
+        tint: Color,
+        title: String,
+        value: String?
+    ) -> some View {
+        NavigationLink(value: route) {
+            RCSettingsLabel(icon: icon, tint: tint, title: title, value: value)
         }
+        .accessibilityIdentifier("hub.route.\(route.identifier)")
     }
 
-    @ViewBuilder
-    private func codecMenu(display: SessionService.DisplayConfig) -> some View {
-        let current = display.codec ?? .h264
-        let codecs = display.selectableCodecs
-        if codecs.count > 1 {
-            Menu {
-                ForEach(codecs) { codec in
-                    Button {
-                        session.setCodec(codec)
-                    } label: {
-                        let title = codec.menuOptionLabel
-                        if codec == current {
-                            Label(title, rabbitIcon: .checkmark)
-                        } else {
-                            Text(title)
+    private var qualitySummary: String {
+        guard let display = session.display else { return prefs.qualityPreset.rawValue }
+        return "\(prefs.qualityPreset.rawValue) · \(display.fps) fps"
+    }
+
+    private var displaySummary: String? {
+        guard let state = session.displaysState, let active = state.activeDisplay else { return nil }
+        return state.displays.count > 1 ? "\(active.name) · 共 \(state.displays.count) 屏" : active.name
+    }
+
+    private var inputSummary: String {
+        input.touchMode == .trackpad
+            ? "触控板 · \(String(format: "%.2g", input.pointerSensitivity))×"
+            : "直点触控"
+    }
+
+    private var audioSummary: String {
+        if !session.isConnected { return "—" }
+        return session.audioMuted ? "本机静音" : "本机播放"
+    }
+
+    private var securitySummary: String {
+        if session.privacyState?.enabled == true { return "防窥已开启" }
+        if session.mutuallyAuthenticated == true { return "已加密" }
+        return session.isConnected ? "未验证" : "—"
+    }
+
+    private var connectionSummary: String {
+        let route = SessionHUD.resolvedTransportLabel(from: session.hud, fallbackTransport: session.activeTransport)
+        return route == "—" ? prefs.connectionMode.shortLabel : "\(prefs.connectionMode.shortLabel) · \(route)"
+    }
+
+    private var diagnosticsSummary: String? {
+        if let progress = session.remoteUpdateStatus, progress.isInProgress { return "升级中" }
+        if DebugLogStore.shared.isEnabled { return "日志记录中" }
+        return session.hostInfo.map { "v\($0.version)" }
+    }
+
+    @ViewBuilder private func destination(_ route: SessionControlRoute) -> some View {
+        switch route {
+        case .files, .terminal, .portMapping:
+            page(route)
+        default:
+            // 从工具条菜单直达的二级页也能一键关闭控制中心；文件 / 终端 / 端口保留各自的工具栏按钮。
+            page(route)
+                .toolbar {
+                    if !embeddedInInspector {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成", action: onClose)
                         }
                     }
                 }
-            } label: {
-                Label("视频编码：\(current.label)", rabbitIcon: .display)
-            }
-            .accessibilityIdentifier("session.codecMenu")
-        } else {
-            LabeledContent {
-                Text("\(current.shortLabel)（远端仅支持 \(current.shortLabel)）")
-                    .foregroundStyle(.secondary)
-            } label: {
-                Label("视频编码", rabbitIcon: .display)
-            }
-            .accessibilityIdentifier("session.codecMenu")
         }
     }
 
-    @ViewBuilder
-    private func resolutionMenu(display: SessionService.DisplayConfig) -> some View {
-        let presets: [SessionService.DisplayConfig.Preset] = {
-            if let resolution = display.selectedResolution,
-               !display.presets.contains(where: { display.matchesPreset($0) }) {
-                let current = SessionService.DisplayConfig.Preset(
-                    width: resolution.width, height: resolution.height,
-                    label: "\(display.resolutionSummary)（当前）",
-                    isHidpi: display.displayHidpi
-                )
-                return [current] + display.presets
-            }
-            return display.presets
-        }()
-        Menu {
-            ForEach(presets, id: \.self) { preset in
-                Button {
-                    session.setStream(width: preset.width, height: preset.height)
-                } label: {
-                    if display.matchesPreset(preset) {
-                        Label(preset.label, rabbitIcon: .checkmark)
-                    } else {
-                        Text(preset.label)
-                    }
-                }
-            }
-        } label: {
-            Label("分辨率：\(display.resolutionSummary)", rabbitIcon: .display)
-        }
-    }
-
-    @ViewBuilder
-    private func fpsMenu(display: SessionService.DisplayConfig) -> some View {
-        Menu {
-            ForEach(Self.fpsOptions(display: display), id: \.self) { fps in
-                Button {
-                    session.setStream(fps: fps)
-                } label: {
-                    if fps == display.fps {
-                        Label("\(fps) fps", rabbitIcon: .checkmark)
-                    } else {
-                        Text("\(fps) fps")
-                    }
-                }
-            }
-        } label: {
-            Label("帧率：\(display.fps) fps", rabbitIcon: .display)
+    @ViewBuilder private func page(_ route: SessionControlRoute) -> some View {
+        switch route {
+        case .quality:
+            SessionQualityPage(session: session)
+        case .displays:
+            SessionDisplaysPage(session: session)
+        case .input:
+            SessionInputPage(session: session, keyboardVisible: $keyboardVisible, onReplayGuide: onReplayGuide)
+        case .clipboard:
+            SessionClipboardPage(session: session)
+        case .audio:
+            SessionAudioPage(session: session, watchOnly: effectiveWatchOnly)
+        case .security:
+            SessionSecurityPage(session: session, watchSession: watchOnly)
+        case .connection:
+            SessionConnectionPage(session: session, onSwitchConnectionMode: onSwitchConnectionMode)
+        case .layout:
+            SessionLayoutPage(watchOnly: effectiveWatchOnly)
+        case .diagnostics:
+            SessionDiagnosticsPage(session: session, device: device, watchOnly: effectiveWatchOnly)
+        case .files:
+            FileTransferView(device: device).modifier(ConnectedTool(session: session))
+        case .terminal:
+            TerminalView().modifier(ConnectedTool(session: session))
+        case .portMapping:
+            PortMappingView(device: device).modifier(ConnectedTool(session: session))
+        case .keyboard:
+            RemoteKeyboard(session: session, deviceKind: device.kind).modifier(ConnectedTool(session: session))
+        case .debugLog:
+            DebugLogViewerView()
         }
     }
 
@@ -900,6 +583,51 @@ struct SessionControlHub: View {
     static func fpsOptions(display: SessionService.DisplayConfig) -> [Int] {
         let cap = display.maxFps
         return Set([30, 60, 90, 120, 144, display.fps, cap].filter { $0 > 0 && $0 <= cap }).sorted()
+    }
+}
+
+/// iOS 控制中心风格的快捷开关：圆形图标 + 名称 + 当前状态。
+struct QuickToggleTile: View {
+    var title: String
+    var state: String
+    var icon: RabbitIcon.Name
+    var active: Bool
+    var enabled = true
+    var identifier: String
+    var action: () -> Void
+
+    var body: some View {
+        Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            action()
+        } label: {
+            VStack(spacing: 6) {
+                RabbitIcon(icon, size: 20)
+                    .foregroundStyle(active ? Color.white : RCColor.textPrimary)
+                    .frame(width: 48, height: 48)
+                    .background(active ? RCColor.accent : RCColor.bgHover, in: Circle())
+                VStack(spacing: 1) {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(RCColor.textPrimary)
+                    Text(state)
+                        .font(.caption2)
+                        .foregroundStyle(active ? RCColor.accent : RCColor.textSecondary)
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.4)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(state)
+        .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
+        .accessibilityIdentifier(identifier)
     }
 }
 

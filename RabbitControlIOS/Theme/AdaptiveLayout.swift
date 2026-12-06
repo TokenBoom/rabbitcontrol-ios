@@ -1,5 +1,15 @@
 import SwiftUI
 
+/// 会话控制中心的呈现形态。
+nonisolated enum SessionControlPresentation: Equatable {
+    /// iPhone 竖屏：底部半屏面板，可上拉至全屏。
+    case sheet
+    /// iPhone 横屏：右侧悬浮抽屉，左侧继续显示远端画面。
+    case drawer
+    /// iPad 宽屏：右侧并排检查器，远端画面同步收窄不被遮挡。
+    case inspector
+}
+
 /// 跨设备响应式布局计算规则（纯函数、无全局状态，便于单元测试覆盖所有尺寸断点）。
 ///
 /// 布局结构一律由 Size Class 与实时容器视口几何尺寸共同决定，不硬编码 `UIDevice` 型号，
@@ -76,4 +86,50 @@ nonisolated enum RCLayout {
     ) -> Bool {
         verticalSizeClass == .compact || availableWidth >= 660
     }
+
+    /// 会话控制中心的呈现形态：iPad 宽屏并排检查器；横向且高度紧凑（iPhone 横屏）时改用右侧抽屉，
+    /// 避免全屏面板完全遮住远端画面；其余（含 iPad 窄分屏）使用底部面板。
+    static func sessionControlPresentation(
+        horizontalSizeClass: UserInterfaceSizeClass?,
+        verticalSizeClass: UserInterfaceSizeClass?,
+        viewportSize: CGSize
+    ) -> SessionControlPresentation {
+        if prefersSessionSideInspector(
+            horizontalSizeClass: horizontalSizeClass,
+            verticalSizeClass: verticalSizeClass,
+            viewportSize: viewportSize
+        ) {
+            return .inspector
+        }
+        if verticalSizeClass == .compact, viewportSize.width >= 560, viewportSize.width > viewportSize.height {
+            return .drawer
+        }
+        return .sheet
+    }
+
+    /// 横屏抽屉宽度：约占视口 44%，限定在 320–420pt 之间。
+    static func sessionDrawerWidth(viewportWidth: CGFloat) -> CGFloat {
+        min(420, max(320, (viewportWidth * 0.44).rounded()))
+    }
+
+    /// 「适配本机屏幕」虚拟显示器的逻辑分辨率：与会话画面可用区域同比例，远端桌面可铺满屏幕不留黑边。
+    /// 短边不足 `minShortSide` 时等比放大，保证手机上的桌面仍有足够的可用空间；长边超过 `maxLongSide` 时等比收回；
+    /// 宽高取偶数（HiDPI 2x 与视频编码都要求偶数边长）。视口过小（尚未完成布局）返回 `nil`。
+    static func fittedVirtualDisplaySize(
+        viewport: CGSize,
+        minShortSide: CGFloat = 640,
+        maxLongSide: CGFloat = 2560
+    ) -> (width: Int, height: Int)? {
+        guard viewport.width >= 200, viewport.height >= 200 else { return nil }
+        var scale = max(1, minShortSide / min(viewport.width, viewport.height))
+        let longSide = max(viewport.width, viewport.height) * scale
+        if longSide > maxLongSide { scale *= maxLongSide / longSide }
+        func even(_ value: CGFloat) -> Int { max(2, Int((value * scale / 2).rounded()) * 2) }
+        return (even(viewport.width), even(viewport.height))
+    }
+}
+
+extension EnvironmentValues {
+    /// 会话画面的可用区域（安全区内），用于生成与本机屏幕同比例的虚拟显示器。
+    @Entry var sessionViewportSize: CGSize = .zero
 }

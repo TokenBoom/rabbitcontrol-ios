@@ -66,6 +66,10 @@ struct FileTransferView: View {
         tools.transfers.filter { $0.status == "active" }.count
     }
 
+    private var finishedTransferIDs: [UInt64] {
+        tools.transfers.filter(\.isTerminal).map(\.id)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             Picker("文件视图", selection: $activePane) {
@@ -115,7 +119,7 @@ struct FileTransferView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if activePane == .remote {
-                    if fileAllowed && !sortedRemoteFilesOnly.isEmpty {
+                    if fileAllowed && tools.fileEntries.contains(where: { !$0.isDir }) {
                         Button(isSelectingRemote ? "完成" : "多选") {
                             isSelectingRemote.toggle()
                             if !isSelectingRemote { selectedRemoteNames.removeAll() }
@@ -174,10 +178,14 @@ struct FileTransferView: View {
                 list(requestedPath)
             }
         }
-        .onChange(of: tools.transfers) {
+        .onChange(of: finishedTransferIDs) {
+            // 仅在有传输结束时重读本机目录，进度刷新不触发磁盘读取。
             if activePane == .local {
                 reloadLocalDirectory()
             }
+        }
+        .onChange(of: activePane) { _, pane in
+            if pane == .local { reloadLocalDirectory() }
         }
     }
 
@@ -199,11 +207,12 @@ struct FileTransferView: View {
             }
             if isSelectingRemote {
                 HStack {
-                    Button(selectedRemoteNames.count == sortedRemoteFilesOnly.count ? "取消全选" : "全选文件") {
-                        if selectedRemoteNames.count == sortedRemoteFilesOnly.count {
+                    let fileNames = remoteFileNames
+                    Button(selectedRemoteNames.count == fileNames.count ? "取消全选" : "全选文件") {
+                        if selectedRemoteNames.count == fileNames.count {
                             selectedRemoteNames.removeAll()
                         } else {
-                            selectedRemoteNames = Set(sortedRemoteFilesOnly.map(\.name))
+                            selectedRemoteNames = Set(fileNames)
                         }
                     }
                     Spacer()
@@ -249,7 +258,7 @@ struct FileTransferView: View {
                 } else if tools.fileEntries.isEmpty {
                     Text("暂无文件").foregroundStyle(.secondary)
                 }
-                ForEach(sortedEntries) { entry in
+                ForEach(tools.fileEntries) { entry in
                     remoteEntryRow(entry)
                 }
             }
@@ -456,7 +465,7 @@ struct FileTransferView: View {
                     if item.status == "active" {
                         Button("取消") {
                             guard let sid = session.sessionID else { return }
-                            actionError = tools.fileCancel(sessionID: sid, transferID: item.id)
+                            Task { actionError = await tools.fileCancel(sessionID: sid, transferID: item.id) }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -481,7 +490,7 @@ struct FileTransferView: View {
                 if tools.transfers.contains(where: { $0.status != "active" }) {
                     Button("清除已完成") {
                         guard let sid = session.sessionID else { return }
-                        actionError = tools.fileClearFinished(sessionID: sid)
+                        Task { actionError = await tools.fileClearFinished(sessionID: sid) }
                     }.font(.caption)
                 }
             }
@@ -674,15 +683,8 @@ struct FileTransferView: View {
         if let sid = session.sessionID { tools.fileList(sessionID: sid, path: path) }
     }
 
-    private var sortedEntries: [ToolService.RemoteFileEntry] {
-        tools.fileEntries.sorted {
-            if $0.isDir != $1.isDir { return $0.isDir }
-            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-        }
-    }
-
-    private var sortedRemoteFilesOnly: [ToolService.RemoteFileEntry] {
-        sortedEntries.filter { !$0.isDir }
+    private var remoteFileNames: [String] {
+        tools.fileEntries.filter { !$0.isDir }.map(\.name)
     }
 
     private func bytes(_ count: UInt64) -> String {
@@ -697,10 +699,14 @@ struct FileTransferView: View {
     private func createFolder() {
         guard isValidName(folderName), let sid = session.sessionID else { return }
         let path = tools.currentPath
-        actionError = tools.fileMkdir(sessionID: sid, parent: path, name: folderName.trimmingCharacters(in: .whitespacesAndNewlines))
-        if actionError == nil {
-            feedback = "已创建文件夹"
-            list(path)
+        let name = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            let error = await tools.fileMkdir(sessionID: sid, parent: path, name: name)
+            actionError = error
+            if error == nil, session.sessionID == sid {
+                feedback = "已创建文件夹"
+                list(path)
+            }
         }
     }
 

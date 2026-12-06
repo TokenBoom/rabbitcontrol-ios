@@ -3,9 +3,10 @@ import Security
 
 struct SessionKeychain {
     var service = "com.rabbitcontrol.ios.login"
+    var account = "session"
     private var key: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-         kSecAttrAccount as String: "session"]
+         kSecAttrAccount as String: account]
     }
 
     func load() throws -> Data? {

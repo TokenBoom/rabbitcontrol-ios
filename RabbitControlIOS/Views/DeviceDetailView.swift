@@ -151,10 +151,15 @@ struct DeviceDetailView: View {
         }
     }
 
+    /// 电源操作按账号设备上报的系统选择命令（未匹配到账号设备时回退列表卡片推断的类型）。
+    private var powerTargetKind: Device.Kind {
+        account.map { Device.Kind(osString: $0.os) } ?? device.kind
+    }
+
     private func confirmPowerAction(_ action: DevicePowerAction) {
         powerConfirmKind = nil
         showMoreTools = false
-        pendingTerminalCommand = action.command
+        pendingTerminalCommand = action.command(for: powerTargetKind)
         standaloneTool = .terminal
     }
 
@@ -238,6 +243,7 @@ struct DeviceDetailView: View {
                 }
                 if showMoreTools {
                     MoreToolsMenuView(
+                        deviceName: account?.displayName ?? device.name,
                         onTool: openMoreTool,
                         onPower: { powerConfirmKind = $0 },
                         onClose: { showMoreTools = false },
@@ -248,6 +254,7 @@ struct DeviceDetailView: View {
                     DevicePowerConfirmView(
                         action: powerConfirmKind,
                         deviceName: account?.displayName ?? device.name,
+                        deviceKind: powerTargetKind,
                         onCancel: { self.powerConfirmKind = nil },
                         onConfirm: { confirmPowerAction(powerConfirmKind) }
                     )
@@ -344,35 +351,7 @@ struct DeviceDetailView: View {
                         sessionMode = .control
                     }
                 } label: {
-                    DevicePreview(device: device, showsCaption: online, fitsFullDesktop: true)
-                        .frame(maxWidth: .infinity)
-                        .aspectRatio(16.0 / 10.0, contentMode: .fit)
-                        .overlay {
-                            if isActiveSessionTarget && !SessionService.shared.mediaPaused {
-                                VStack(spacing: 6) {
-                                    Text("本机正在控制此设备")
-                                        .font(.headline)
-                                    Text("点击返回远控画面")
-                                        .font(.caption)
-                                        .opacity(0.85)
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
-                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
-                            } else if online {
-                                HStack(spacing: 4) {
-                                    Text(isActiveSessionTarget ? "进入桌面（热升级）" : "进入桌面").font(.headline)
-                                    RabbitIcon(.chevronRight, size: 16)
-                                }.foregroundStyle(.white).shadow(radius: 4)
-                            } else {
-                                Text("设备离线")
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(.white)
-                            }
-                        }
-                        .background(.black.opacity(online ? 0 : 0.45))
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    previewCard(cornerRadius: 12)
                 }
                 .buttonStyle(.plain)
                 .disabled(!canConnect)
@@ -497,36 +476,7 @@ struct DeviceDetailView: View {
                         sessionMode = .control
                     }
                 } label: {
-                    DevicePreview(device: device, showsCaption: online, fitsFullDesktop: true)
-                        .frame(maxWidth: .infinity)
-                        .aspectRatio(16.0 / 10.0, contentMode: .fit)
-                        .overlay(alignment: online ? .bottomTrailing : .center) {
-                            if online {
-                                HStack(spacing: 6) {
-                                    RabbitIcon(.cursor, size: 15)
-                                    Text(isActiveSessionTarget ? "进入桌面（热升级）" : "进入远程桌面")
-                                        .font(.subheadline.weight(.semibold))
-                                    RabbitIcon(.chevronRight, size: 13)
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(.black.opacity(0.62), in: Capsule())
-                                .overlay {
-                                    Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 1)
-                                }
-                                .padding(14)
-                            } else {
-                                VStack(spacing: 6) {
-                                    RabbitIcon(.disconnected, size: 24)
-                                    Text("设备当前离线")
-                                        .font(.subheadline.weight(.semibold))
-                                }
-                                .foregroundStyle(.white)
-                            }
-                        }
-                        .background(.black.opacity(online ? 0 : 0.45))
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    previewCard(cornerRadius: 16)
                         .overlay {
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .strokeBorder(RCColor.popoverStroke, lineWidth: 1)
@@ -650,6 +600,68 @@ struct DeviceDetailView: View {
         .padding(.vertical, 24)
         .frame(maxWidth: 736)
         .frame(maxWidth: .infinity)
+    }
+
+    /// 详情页预览卡（手机与 iPad 工作台共用）：最近画面铺满显示，占位图标、离线与在控提示互不重叠，
+    /// 「进入桌面」固定在右下角深色胶囊内，叠在任意画面或浅色占位上都清晰可读。
+    private func previewCard(cornerRadius: CGFloat) -> some View {
+        let controllingDesktop = isActiveSessionTarget && !SessionService.shared.mediaPaused
+        let hasPreview = AuthService.shared.previews[device.id] != nil
+        let showsEntry = online && !controllingDesktop
+        return DevicePreview(
+            device: device,
+            showsCaption: showsEntry,
+            fitsFullDesktop: true,
+            showsPlaceholder: showsEntry
+        )
+        .frame(maxWidth: .infinity)
+        .aspectRatio(16.0 / 10.0, contentMode: .fit)
+        .overlay {
+            if !online && hasPreview {
+                Color.black.opacity(0.5)
+            }
+        }
+        .overlay {
+            if controllingDesktop {
+                VStack(spacing: 6) {
+                    Text("本机正在控制此设备")
+                        .font(.headline)
+                    Text("点击返回远控画面")
+                        .font(.caption)
+                        .opacity(0.85)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else if !online {
+                VStack(spacing: 6) {
+                    RabbitIcon(.disconnected, size: 24)
+                    Text("设备当前离线")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(hasPreview ? Color.white : RCColor.textSecondary)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if showsEntry {
+                HStack(spacing: 6) {
+                    RabbitIcon(.cursor, size: 15)
+                    Text(isActiveSessionTarget ? "进入桌面（热升级）" : "进入桌面")
+                        .font(.subheadline.weight(.semibold))
+                    RabbitIcon(.chevronRight, size: 13)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.black.opacity(0.62), in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 1)
+                }
+                .padding(embeddedInSplit ? 14 : 12)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 
     private var wakeOnLanButton: some View {
@@ -1010,7 +1022,9 @@ struct StandaloneToolSessionView: View {
             )
             return
         }
-        if compactTarget.count == 9, RuntimeService.shared.signalRunning {
+        let signalReady = compactTarget.count == 9 ? await RuntimeService.shared.waitForSignalReady() : false
+        guard !Task.isCancelled else { return }
+        if compactTarget.count == 9, signalReady {
             do {
                 let result = try await RuntimeService.connect(
                     targetID: compactTarget,

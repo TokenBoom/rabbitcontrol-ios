@@ -1,31 +1,118 @@
+import Security
 import SwiftUI
 import UIKit
 
-/// 远程终端系统解锁密码钥匙串辅助（按设备 ID 独立加密存储，对齐基线 §7.2 `v0.2.1`）。
+/// 远程终端系统解锁密码钥匙串辅助（对齐基线 §7.2 `v0.2.1`）。
+///
+/// - 仅账号内九位设备码（经信令 mTLS 认证的设备身份）可记住密码，`IP:端口` 直连目标一律不保存；
+/// - 保存时绑定对端证书指纹，自动解锁前要求当前会话已双向认证且指纹一致，避免把系统密码交给冒充主机；
+/// - 退出登录时全部清除。
 enum TerminalUnlockKeychainStore {
-    private static func keychain(for deviceID: String) -> SessionKeychain {
-        let clean = deviceID.replacingOccurrences(of: " ", with: "").lowercased()
-        return SessionKeychain(service: "com.rabbitcontrol.ios.termunlock.\(clean)")
+    static let service = "com.rabbitcontrol.ios.termunlock"
+    /// 旧版本按设备拆分 service 且未绑定证书指纹，这些条目一律视为不可信并清除。
+    private static let legacyServicePrefix = "com.rabbitcontrol.ios.termunlock."
+    private static let legacyPurgedKey = "termunlock.legacyPurged.v2"
+
+    private nonisolated struct Entry: Codable, Sendable {
+        let password: String
+        let peerFingerprint: String
     }
 
-    static func loadPassword(for deviceID: String?) -> String? {
-        guard let deviceID, !deviceID.isEmpty,
-              let data = try? keychain(for: deviceID).load(),
-              let pwd = String(data: data, encoding: .utf8),
-              !pwd.isEmpty else {
+    static func normalizedDeviceID(_ raw: String?) -> String? {
+        guard let clean = raw?.replacingOccurrences(of: " ", with: ""), CoreClient.isValidDeviceID(clean) else {
             return nil
         }
-        return pwd
+        return clean
     }
 
-    static func savePassword(_ password: String, for deviceID: String?) {
-        guard let deviceID, !deviceID.isEmpty, !password.isEmpty else { return }
-        try? keychain(for: deviceID).store(Data(password.utf8))
+    static func normalizedFingerprint(_ raw: String?) -> String? {
+        guard let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !clean.isEmpty else {
+            return nil
+        }
+        return clean
+    }
+
+    /// 当前会话是否满足记住 / 自动提交系统密码的条件。
+    static func canRemember(deviceID: String?, peerFingerprint: String?, mutuallyAuthenticated: Bool?) -> Bool {
+        mutuallyAuthenticated == true
+            && normalizedDeviceID(deviceID) != nil
+            && normalizedFingerprint(peerFingerprint) != nil
+    }
+
+    private static func keychain(for deviceID: String) -> SessionKeychain {
+        SessionKeychain(service: service, account: deviceID)
+    }
+
+    private static func entry(for deviceID: String?) -> Entry? {
+        guard let id = normalizedDeviceID(deviceID),
+              let data = try? keychain(for: id).load() else { return nil }
+        return try? JSONDecoder().decode(Entry.self, from: data)
+    }
+
+    /// 读取已保存密码：仅当保存时的证书指纹与当前会话指纹一致才返回。
+    static func loadPassword(for deviceID: String?, peerFingerprint: String?) -> String? {
+        guard let fingerprint = normalizedFingerprint(peerFingerprint),
+              let saved = entry(for: deviceID),
+              saved.peerFingerprint == fingerprint,
+              !saved.password.isEmpty else {
+            return nil
+        }
+        return saved.password
+    }
+
+    static func hasPassword(for deviceID: String?) -> Bool {
+        entry(for: deviceID) != nil
+    }
+
+    @discardableResult
+    static func savePassword(_ password: String, for deviceID: String?, peerFingerprint: String?) -> Bool {
+        guard !password.isEmpty,
+              let id = normalizedDeviceID(deviceID),
+              let fingerprint = normalizedFingerprint(peerFingerprint),
+              let data = try? JSONEncoder().encode(Entry(password: password, peerFingerprint: fingerprint)) else {
+            return false
+        }
+        return (try? keychain(for: id).store(data)) != nil
     }
 
     static func clearPassword(for deviceID: String?) {
-        guard let deviceID, !deviceID.isEmpty else { return }
-        try? keychain(for: deviceID).remove()
+        guard let id = normalizedDeviceID(deviceID) else { return }
+        try? keychain(for: id).remove()
+    }
+
+    /// 退出登录：删除全部已保存的远端系统密码（含旧版条目）。
+    static func clearAll() {
+        SecItemDelete([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+        ] as CFDictionary)
+        deleteLegacyEntries()
+    }
+
+    /// 启动时一次性清除旧版未绑定证书指纹的条目。
+    static func purgeLegacyEntriesIfNeeded(defaults: UserDefaults = .standard) {
+        guard !defaults.bool(forKey: legacyPurgedKey) else { return }
+        deleteLegacyEntries()
+        defaults.set(true, forKey: legacyPurgedKey)
+    }
+
+    private static func deleteLegacyEntries() {
+        var result: CFTypeRef?
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true,
+        ]
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else { return }
+        for item in items {
+            guard let itemService = item[kSecAttrService as String] as? String,
+                  itemService.hasPrefix(legacyServicePrefix) else { continue }
+            SecItemDelete([
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: itemService,
+            ] as CFDictionary)
+        }
     }
 }
 
@@ -63,6 +150,14 @@ struct TerminalView: View {
     }
     private var ready: Bool {
         session.isConnected && terminalAllowed && !isHostTerminalLocked && tools.termID != nil && !tools.terminalExited
+    }
+    /// 仅经 mTLS 双向认证的账号设备才允许记住 / 自动提交远端系统密码。
+    private var canRememberSystemPassword: Bool {
+        TerminalUnlockKeychainStore.canRemember(
+            deviceID: session.targetDeviceID,
+            peerFingerprint: session.peerCertFingerprint,
+            mutuallyAuthenticated: session.mutuallyAuthenticated
+        )
     }
 
     var body: some View {
@@ -120,7 +215,7 @@ struct TerminalView: View {
                         }
                     }
 
-                    if TerminalUnlockKeychainStore.loadPassword(for: session.targetDeviceID) != nil {
+                    if TerminalUnlockKeychainStore.hasPassword(for: session.targetDeviceID) {
                         Divider()
                         Button(role: .destructive) {
                             TerminalUnlockKeychainStore.clearPassword(for: session.targetDeviceID)
@@ -237,8 +332,8 @@ struct TerminalView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     Group {
-                        if let active = tools.activeTerminal, !active.output.isEmpty {
-                            Text(active.screen.renderAttributedString())
+                        if let active = tools.activeTerminal, active.hasOutput {
+                            Text(active.displayText)
                         } else {
                             Text(tools.lastError ?? "等待终端输出…")
                                 .foregroundStyle(.white.opacity(0.65))
@@ -264,7 +359,7 @@ struct TerminalView: View {
                     viewportSize = newSize
                     syncGridSize(newSize)
                 }
-                .onChange(of: tools.terminalOutput) { if followOutput { proxy.scrollTo("tail", anchor: .bottom) } }
+                .onChange(of: tools.terminalOutputRevision) { if followOutput { proxy.scrollTo("tail", anchor: .bottom) } }
                 .onChange(of: followOutput) { if followOutput { proxy.scrollTo("tail", anchor: .bottom) } }
             }
 
@@ -425,9 +520,15 @@ struct TerminalView: View {
                         .foregroundStyle(.white)
                         .accessibilityIdentifier("terminal.unlockPassword")
 
-                    Toggle("记住此设备系统密码（加密存入本机钥匙串）", isOn: $rememberSystemPassword)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.82))
+                    if canRememberSystemPassword {
+                        Toggle("记住此设备系统密码（加密存入本机钥匙串）", isOn: $rememberSystemPassword)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.82))
+                    } else {
+                        Text("当前连接未经设备证书双向认证（如 IP 直连），系统密码不会保存。")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
 
                     if retryAfter > 0 {
                         Text("密码重试过快，请等待 \(retryAfter) 秒后再试。")
@@ -546,8 +647,11 @@ struct TerminalView: View {
     // MARK: - 动作处理
 
     private func tryAutoUnlockIfNeeded(sessionID: UInt64) {
-        guard isHostTerminalLocked, !didAttemptAutoUnlock else { return }
-        guard let saved = TerminalUnlockKeychainStore.loadPassword(for: session.targetDeviceID) else { return }
+        guard isHostTerminalLocked, !didAttemptAutoUnlock, canRememberSystemPassword else { return }
+        guard let saved = TerminalUnlockKeychainStore.loadPassword(
+            for: session.targetDeviceID,
+            peerFingerprint: session.peerCertFingerprint
+        ) else { return }
         didAttemptAutoUnlock = true
         isUnlocking = true
         Task {
@@ -568,8 +672,12 @@ struct TerminalView: View {
             defer { isUnlocking = false }
             switch await tools.submitTerminalUnlock(sessionID: sid, password: candidate) {
             case .success:
-                if rememberSystemPassword {
-                    TerminalUnlockKeychainStore.savePassword(candidate, for: session.targetDeviceID)
+                if rememberSystemPassword, canRememberSystemPassword {
+                    TerminalUnlockKeychainStore.savePassword(
+                        candidate,
+                        for: session.targetDeviceID,
+                        peerFingerprint: session.peerCertFingerprint
+                    )
                 }
                 unlockPassword = ""
                 let grid = ToolService.calculateTerminalGrid(viewportSize: viewportSize, fontSize: fontSize)

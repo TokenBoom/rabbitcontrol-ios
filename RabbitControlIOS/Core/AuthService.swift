@@ -159,6 +159,8 @@ final class AuthService {
         devicesUiError.map { $0.message.isEmpty ? $0.title : $0.message }
     }
     private(set) var loadingDevices = false
+    /// 登录 / 注册请求所处阶段，供登录页展示分阶段进度。
+    private(set) var authPhase: AuthPhase = .idle
     private var refreshRequest: UUID?
     private var refreshTask: Task<Void, Never>?
     private var inFlightTokenRefresh: Task<Bool, Never>?
@@ -247,6 +249,8 @@ final class AuthService {
     ) async throws {
         // 先探测:TLS 服务端对明文连接会直接断开,probe 内会自动升级 HTTPS 并锚定 CA
         let requested = serverTarget
+        authPhase = .connecting
+        defer { authPhase = .idle }
         let probe = await probeServer(requested)
         guard serverTarget == requested else {
             throw AuthError.structured(CoreClient.resolveUiError(code: RCErrorCodes.authSuperseded))
@@ -256,9 +260,10 @@ final class AuthService {
         var payload = serverTarget.payload
         payload["email"] = email
         payload["password"] = password
-        payload["hostname"] = UIDevice.current.name
+        payload["hostname"] = LocalDeviceName.current
         payload["os"] = "ios"
         let json = String(data: try JSONSerialization.data(withJSONObject: payload), encoding: .utf8)!
+        authPhase = .authenticating
         let raw = await Task.detached(priority: .userInitiated) {
             Self.withRustString(json.withCString {
                 isRegister ? rc_auth_register($0) : rc_auth_login($0)
@@ -325,6 +330,7 @@ final class AuthService {
         loadingDevices = false
         RuntimeService.shared.logout()
         AppLockStore.shared.resetOnLogout()
+        TerminalUnlockKeychainStore.clearAll()
         session = nil
         devices = []
         previews.removeAll()
@@ -456,10 +462,26 @@ final class AuthService {
         guard !Self.uiTestingMock, isLoggedIn, refreshTask == nil else { return }
         refreshTask = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refreshDevices()
+                guard let self else { return }
+                if self.shouldPollDeviceList {
+                    await self.refreshDevices()
+                } else {
+                    await self.refreshTokensIfExpiring()
+                }
                 try? await Task.sleep(for: .seconds(10))
             }
         }
+    }
+
+    /// 远控会话进行中或应用不在前台时暂停设备列表轮询，避免与会话争用网络。
+    private var shouldPollDeviceList: Bool {
+        UIApplication.shared.applicationState == .active && SessionService.shared.sessionID == nil
+    }
+
+    /// 暂停轮询期间仍按需续期访问令牌：信令重连与一键连接依赖有效的访问令牌。
+    private func refreshTokensIfExpiring() async {
+        guard let session, (session.expiresAt ?? 0) < Date.now.timeIntervalSince1970 + 210 else { return }
+        await refreshTokens()
     }
 
     // MARK: - 内部
@@ -593,6 +615,12 @@ final class AuthService {
         guard let raw else { throw AuthError.noResponse }
         if let uiErr = Self.envelopeUiError(in: raw) { throw AuthError.structured(uiErr) }
         await refreshDevices()
+    }
+
+    nonisolated enum AuthPhase: Equatable, Sendable {
+        case idle
+        case connecting
+        case authenticating
     }
 
     nonisolated enum AuthError: LocalizedError, Equatable, Sendable {

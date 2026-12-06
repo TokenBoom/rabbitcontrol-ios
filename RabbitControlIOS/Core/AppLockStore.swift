@@ -7,6 +7,8 @@ import SwiftUI
 ///
 /// 安全边界：
 /// - 锁口令经随机 16 字节盐值 SHA-256 摘要后仅存系统钥匙串（`SessionKeychain`），绝不落盘明文；
+/// - 是否启用以钥匙串校验器为准（卸载重装会清空 UserDefaults 但保留钥匙串），读取异常时按已启用处理；
+/// - 失败次数与冷却截止时间同样存入钥匙串，重启 App 不会清零，冷却时长随失败次数逐级加长；
 /// - `isLocked == true` 时，`requireUnlocked()` 阻断一切出站连接与远程工具调用；
 /// - 支持 Face ID / Touch ID 生物识别解锁及前后台超时自动锁定。
 @Observable
@@ -36,6 +38,22 @@ final class AppLockStore {
         let digestHex: String
     }
 
+    private nonisolated struct ThrottleState: Codable, Equatable, Sendable {
+        var failedAttempts: Int
+        var cooldownUntil: Date?
+    }
+
+    /// 当前进程是否为单元测试宿主（XCTest 注入的配置文件路径）。
+    private nonisolated static let isHostedUnitTest =
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+
+    /// 新设置的应用锁密码长度范围（已有的旧密码仍可正常验证）。
+    nonisolated static let passwordLengthRange = 6...32
+    /// 连续失败达到该次数后进入冷却。
+    nonisolated static let maxAttemptsBeforeCooldown = 5
+    /// 第 5、6、7… 次失败后的冷却时长（秒），超出部分按最后一档计算。
+    nonisolated static let cooldownSchedule: [TimeInterval] = [5, 30, 60, 300, 900, 3600]
+
     private(set) var isEnabled: Bool
     private(set) var isLocked: Bool
     var biometricsEnabled: Bool {
@@ -50,6 +68,7 @@ final class AppLockStore {
 
     private let defaults: UserDefaults
     private let keychain: SessionKeychain
+    private let throttleKeychain: SessionKeychain
     private var backgroundedAt: Date?
 
     init(
@@ -58,16 +77,27 @@ final class AppLockStore {
     ) {
         self.defaults = defaults
         self.keychain = SessionKeychain(service: keychainService)
-        let hasVerifier = (try? self.keychain.load()) != nil
-        let enabledPref = defaults.bool(forKey: "applock.enabled") && hasVerifier
-        self.isEnabled = enabledPref
+        self.throttleKeychain = SessionKeychain(service: keychainService, account: "throttle")
+        let enabled: Bool
+        do {
+            enabled = try keychain.load() != nil
+        } catch {
+            enabled = true
+        }
+        self.isEnabled = enabled
         self.biometricsEnabled = defaults.object(forKey: "applock.biometrics") == nil
             ? true
             : defaults.bool(forKey: "applock.biometrics")
         let rawDelay = defaults.object(forKey: "applock.delaySec") as? Int ?? AutoLockDelay.oneMinute.rawValue
         self.autoLockDelay = AutoLockDelay(rawValue: rawDelay) ?? .oneMinute
-        // UI 测试注入默认不锁屏，除非测试显式调用 lock()
-        self.isLocked = enabledPref && !AuthService.uiTestingMock
+        // UI 测试注入与单元测试宿主进程默认不锁屏（除非测试显式调用 lockNow()），
+        // 避免开发模拟器钥匙串中残留的应用锁让输入相关用例失效。
+        self.isLocked = enabled && !AuthService.uiTestingMock && !Self.isHostedUnitTest
+        if let data = try? throttleKeychain.load(),
+           let saved = try? JSONDecoder().decode(ThrottleState.self, from: data) {
+            self.failedAttempts = max(0, saved.failedAttempts)
+            self.cooldownUntil = saved.cooldownUntil
+        }
     }
 
     /// 检查设备硬件是否支持 Face ID / Touch ID。
@@ -97,14 +127,14 @@ final class AppLockStore {
         }
     }
 
-    /// 首次启用本地应用锁（设置 4–32 位 PIN 或锁定密码）。
+    /// 首次启用本地应用锁（设置 6–32 位 PIN 或锁定密码）。
     func enable(newPassword: String) throws {
         let cleaned = newPassword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (4...32).contains(cleaned.count) else {
+        guard Self.passwordLengthRange.contains(cleaned.count) else {
             throw RCUiErrorFailure(
                 uiError: CoreClient.resolveUiError(
                     code: RCErrorCodes.validationInvalidInput,
-                    detail: "应用锁密码长度需为 4–32 位。"
+                    detail: "应用锁密码长度需为 \(Self.passwordLengthRange.lowerBound)–\(Self.passwordLengthRange.upperBound) 位。"
                 )
             )
         }
@@ -114,83 +144,131 @@ final class AppLockStore {
         defaults.set(true, forKey: "applock.enabled")
         isEnabled = true
         isLocked = false
-        failedAttempts = 0
-        cooldownUntil = nil
+        resetThrottle()
     }
 
-    /// 修改已启用的应用锁密码。
-    func changePassword(current: String, newPassword: String) throws {
-        guard verifyPassword(current) else {
-            throw RCUiErrorFailure(
-                uiError: CoreClient.resolveUiError(
-                    code: RCErrorCodes.authInvalidCredentials,
-                    detail: "当前应用锁密码不正确。"
-                )
-            )
+    /// 修改已启用的应用锁密码（与解锁共用失败计数与冷却）。
+    func changePassword(current: String, newPassword: String, now: Date = .now) throws {
+        if case .failure(let err) = checkPassword(current, now: now) {
+            throw RCUiErrorFailure(uiError: err)
         }
         try enable(newPassword: newPassword)
     }
 
-    /// 验证原密码后关闭应用锁。
-    func disable(current: String) throws {
-        guard verifyPassword(current) else {
-            throw RCUiErrorFailure(
-                uiError: CoreClient.resolveUiError(
-                    code: RCErrorCodes.authInvalidCredentials,
-                    detail: "当前应用锁密码不正确。"
-                )
-            )
+    /// 验证原密码后关闭应用锁（与解锁共用失败计数与冷却）。
+    func disable(current: String, now: Date = .now) throws {
+        if case .failure(let err) = checkPassword(current, now: now) {
+            throw RCUiErrorFailure(uiError: err)
         }
-        try keychain.remove()
-        defaults.set(false, forKey: "applock.enabled")
-        isEnabled = false
-        isLocked = false
-        failedAttempts = 0
-        cooldownUntil = nil
+        try removeLockConfiguration()
     }
 
-    /// 登出账号时同步解除锁定遮罩（不删除用户配置，或可安全复位）。
+    /// 登出账号时同步解除锁定遮罩（保留应用锁配置）。
     func resetOnLogout() {
         isLocked = false
-        failedAttempts = 0
-        cooldownUntil = nil
+        resetThrottle()
+    }
+
+    /// 忘记应用锁密码时随退出登录一并清除应用锁（登录会话已删除，重新登录后可再次设置）。
+    func resetAfterForgottenPassword() {
+        try? removeLockConfiguration()
     }
 
     /// 立即锁定客户端。
     func lockNow() {
         guard isEnabled else { return }
         SessionService.shared.releasePressedInput()
+        RCErrorCenter.shared.dismissPresentedSheets()
+        // 已经锁定，不再需要回到前台时的超时判定；否则解锁后一次迟到的 `.active` 会再次锁定。
+        backgroundedAt = nil
         isLocked = true
     }
 
-    /// 使用密码尝试解锁（含连续 5 次错误后的防爆破冷却退避）。
+    /// 使用密码尝试解锁（连续 5 次错误后进入逐级加长的防爆破冷却）。
     func unlock(password: String, now: Date = .now) -> Result<Void, RCUiError> {
-        if let cooldownUntil, now < cooldownUntil {
-            let secs = max(1, Int(ceil(cooldownUntil.timeIntervalSince(now))))
-            return .failure(CoreClient.resolveUiError(
-                code: RCErrorCodes.networkRateLimited,
-                detail: "尝试次数过多，请在 \(secs) 秒后重试。"
-            ))
-        }
-        if verifyPassword(password) {
+        let result = checkPassword(password, now: now)
+        if case .success = result {
             isLocked = false
-            failedAttempts = 0
-            cooldownUntil = nil
+            backgroundedAt = nil
+        }
+        return result
+    }
+
+    private func checkPassword(_ candidate: String, now: Date) -> Result<Void, RCUiError> {
+        if let cooldownUntil, now < cooldownUntil {
+            let remaining = cooldownUntil.timeIntervalSince(now)
+            return .failure(Self.cooldownError("请在 \(Self.formatDuration(remaining)) 后重试。"))
+        }
+        if verifyPassword(candidate) {
+            resetThrottle()
             return .success(())
         }
         failedAttempts += 1
-        if failedAttempts >= 5 {
-            let penalty = min(60, 5 * (1 << min(3, failedAttempts - 5)))
-            cooldownUntil = now.addingTimeInterval(TimeInterval(penalty))
-            return .failure(CoreClient.resolveUiError(
-                code: RCErrorCodes.networkRateLimited,
-                detail: "应用锁密码错误，已进入 \(penalty) 秒保护冷却。"
-            ))
+        if failedAttempts >= Self.maxAttemptsBeforeCooldown {
+            let penalty = Self.cooldownSeconds(forFailures: failedAttempts)
+            cooldownUntil = now.addingTimeInterval(penalty)
+            persistThrottle()
+            return .failure(Self.cooldownError("应用锁密码错误，已进入 \(Self.formatDuration(penalty)) 保护冷却。"))
         }
-        return .failure(CoreClient.resolveUiError(
+        persistThrottle()
+        return .failure(RCUiError(
             code: RCErrorCodes.authInvalidCredentials,
-            detail: "应用锁密码错误（已失败 \(failedAttempts)/5 次）。"
+            title: "应用锁密码错误",
+            message: "已失败 \(failedAttempts)/\(Self.maxAttemptsBeforeCooldown) 次，连续输错将进入保护冷却。",
+            suggestion: "",
+            severity: .warning,
+            presentation: .inline,
+            action: .none,
+            retryable: true
         ))
+    }
+
+    /// 本地应用锁的冷却提示（沿用 `network.rate_limited` 码，但文案不能误导为服务器限流）。
+    private static func cooldownError(_ message: String) -> RCUiError {
+        RCUiError(
+            code: RCErrorCodes.networkRateLimited,
+            title: "尝试次数过多",
+            message: message,
+            suggestion: "冷却结束后再输入应用锁密码，或使用生物识别解锁。",
+            severity: .warning,
+            presentation: .inline,
+            action: .none,
+            retryable: true
+        )
+    }
+
+    nonisolated static func cooldownSeconds(forFailures failures: Int) -> TimeInterval {
+        let index = max(0, failures - maxAttemptsBeforeCooldown)
+        return cooldownSchedule[min(index, cooldownSchedule.count - 1)]
+    }
+
+    nonisolated static func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = max(1, Int(ceil(seconds)))
+        if total < 60 { return "\(total) 秒" }
+        if total < 3600 { return "\(Int(ceil(Double(total) / 60))) 分钟" }
+        return "\(Int(ceil(Double(total) / 3600))) 小时"
+    }
+
+    private func removeLockConfiguration() throws {
+        try keychain.remove()
+        defaults.set(false, forKey: "applock.enabled")
+        isEnabled = false
+        isLocked = false
+        resetThrottle()
+    }
+
+    private func resetThrottle() {
+        failedAttempts = 0
+        cooldownUntil = nil
+        persistThrottle()
+    }
+
+    private func persistThrottle() {
+        if failedAttempts == 0 && cooldownUntil == nil {
+            try? throttleKeychain.remove()
+        } else if let data = try? JSONEncoder().encode(ThrottleState(failedAttempts: failedAttempts, cooldownUntil: cooldownUntil)) {
+            try? throttleKeychain.store(data)
+        }
     }
 
     /// 调用系统 Face ID / Touch ID 解锁。
@@ -209,8 +287,8 @@ final class AppLockStore {
             )
             if success {
                 isLocked = false
-                failedAttempts = 0
-                cooldownUntil = nil
+                backgroundedAt = nil
+                resetThrottle()
             }
             return success
         } catch {

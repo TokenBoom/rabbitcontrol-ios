@@ -74,7 +74,7 @@ final class RuntimeService {
             ])
         }
         let startJSON = signalRunning && initJSON == nil ? nil : Self.jsonString([
-            "hostname": UIDevice.current.name,
+            "hostname": LocalDeviceName.current,
             "os": "ios",
             "lan_addrs": Self.localLANIPv4Addresses(),
         ])
@@ -118,6 +118,19 @@ final class RuntimeService {
                 }
             }
         }
+    }
+
+    /// 等待信令注册就绪：切网或启动时信令正在后台重建，立即连接会必然得到 `signal.not_started`。
+    /// 已就绪立即返回 `true`；未登录、任务取消或超时返回当前状态。
+    func waitForSignalReady(timeout: Duration = .seconds(8)) async -> Bool {
+        if signalRunning { return true }
+        guard !AuthService.uiTestingMock, AuthService.shared.isLoggedIn else { return false }
+        let deadline = ContinuousClock.now + timeout
+        while !signalRunning, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(200))
+            if Task.isCancelled { return false }
+        }
+        return signalRunning
     }
 
     /// 切网后携带最新局域网 IPv4 列表重建信令会话，加速同网段 P2P 路由更新。

@@ -1,47 +1,76 @@
 import SwiftUI
+import UIKit
 
-struct SettingsView: View {
+struct DisplaySettingsView: View {
     @State private var prefs = PrefsStore.shared
-    @State private var input = InteractionPrefs.shared
-    @State private var debugStore = DebugLogStore.shared
-    @State private var logBytes: UInt64 = DebugLogStore.totalLogBytes()
-    private var proxyStore: ProxyConfigStore { .shared }
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    private var debugLogBinding: Binding<Bool> {
-        Binding(
-            get: { debugStore.isEnabled },
-            set: { newValue in
-                debugStore.setEnabled(newValue)
-                logBytes = DebugLogStore.totalLogBytes()
-            }
-        )
+    private var presetColumns: Int { horizontalSizeClass == .regular ? 5 : 3 }
+
+    private var presetRows: [[PrefsStore.QualityPreset]] {
+        let all = PrefsStore.QualityPreset.allCases
+        return stride(from: 0, to: all.count, by: presetColumns).map {
+            Array(all[$0..<min($0 + presetColumns, all.count)])
+        }
     }
 
     var body: some View {
         Form {
             Section {
-                Picker("画质档位", selection: $prefs.qualityPreset) {
-                    ForEach(PrefsStore.QualityPreset.allCases) { Text($0.pickerLabel).tag($0) }
-                }.accessibilityIdentifier("settings.qualityPreset")
+                RCPageHeader(
+                    icon: .display,
+                    tint: RCTint.blue,
+                    message: "新会话默认采用的画质档位与视频编码，连接后可在会话控制面板中随时调整。"
+                ) {
+                    HStack(spacing: 6) {
+                        RCStatusChip(text: prefs.qualityPreset.rawValue, tone: .accent, showsDot: false)
+                        RCStatusChip(text: prefs.preferredCodec.shortLabel, tone: .accent, showsDot: false)
+                        RCStatusChip(text: "\(prefs.effectiveFps) fps", tone: .accent, showsDot: false)
+                    }
+                }
+            }
+
+            Section {
+                Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+                    ForEach(presetRows, id: \.self) { row in
+                        GridRow {
+                            ForEach(row) { preset in
+                                presetTile(preset)
+                            }
+                        }
+                    }
+                }
+                .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12))
+
                 if prefs.qualityPreset == .custom {
                     Stepper("码率：\(Double(prefs.customBitrateBps) / 1_000_000, specifier: "%.1f") Mbps",
                             value: $prefs.customBitrateBps, in: 1_000_000...150_000_000, step: 1_000_000)
+                        .monospacedDigit()
                     Stepper("帧率：\(prefs.customFps) fps", value: $prefs.customFps, in: 15...120, step: 15)
+                        .monospacedDigit()
                 } else if prefs.qualityPreset == .auto {
                     LabeledContent("码率", value: "10–36 Mbps 自适应")
                     LabeledContent("帧率", value: "\(prefs.effectiveFps) fps")
-                } else {
-                    LabeledContent("码率", value: "\(prefs.effectiveBitrateBps / 1_000_000) Mbps")
-                    LabeledContent("帧率", value: "\(prefs.effectiveFps) fps")
                 }
+            } header: {
+                Text("画质档位")
+            } footer: {
+                Text("码率越高画面越清晰，同时占用更多带宽；「自动」会按被控端分辨率与帧率自适应调节。")
+            }
+
+            Section {
                 Picker("视频编码", selection: $prefs.preferredCodec) {
                     ForEach(VideoCodec.selectablePreferenceCases) { codec in
-                        Text(codec.preferenceLabel).tag(codec)
+                        RCSettingsLabel(title: codecTitle(codec), subtitle: codecDetail(codec))
+                            .tag(codec)
                     }
-                }.accessibilityIdentifier("settings.preferredCodec")
-                Toggle("静止画面无损文字锐化", isOn: $prefs.stillRefinementEnabled)
-                    .accessibilityIdentifier("settings.stillRefinement")
-            } header: { Text("默认画质") } footer: {
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+                .accessibilityIdentifier("settings.preferredCodec")
+            } header: {
+                Text("视频编码")
+            } footer: {
                 Text(
                     VideoCodec.isHardwareAV1DecodeSupported
                         ? "支持 AV1 硬件解码与 H.265 高效编码；被控端不支持所选编码时自动安全降级，分辨率默认跟随被控端。"
@@ -50,20 +79,248 @@ struct SettingsView: View {
             }
 
             Section {
+                Toggle(isOn: $prefs.stillRefinementEnabled) {
+                    RCSettingsLabel(title: "静止画面无损文字锐化", subtitle: "画面静止时补发无损图块，让文字与线条更锐利")
+                }
+                .accessibilityIdentifier("settings.stillRefinement")
+                Toggle(isOn: $prefs.showHUD) {
+                    RCSettingsLabel(title: "显示连接统计", subtitle: "在会话画面上叠加延迟、帧率与码率等实时数据")
+                }
+                .accessibilityIdentifier("settings.showHUD")
+            } header: {
+                Text("画面显示")
+            }
+        }
+        .rcGroupedPage()
+        .navigationTitle("画质与显示")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func presetTile(_ preset: PrefsStore.QualityPreset) -> some View {
+        let selected = prefs.qualityPreset == preset
+        let spec: String = switch preset {
+        case .auto: "自适应"
+        case .custom: "手动设置"
+        default: "\(preset.bitrateBps / 1_000_000)M · \(preset.fps)fps"
+        }
+        return Button {
+            guard !selected else { return }
+            UISelectionFeedbackGenerator().selectionChanged()
+            withAnimation(.snappy(duration: 0.2)) { prefs.qualityPreset = preset }
+        } label: {
+            VStack(spacing: 3) {
+                Text(preset.rawValue)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(selected ? RCColor.accent : RCColor.textPrimary)
+                Text(spec)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(selected ? RCColor.accent.opacity(0.85) : RCColor.textSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .background(
+                selected ? RCColor.accent.opacity(0.1) : LoginPalette.fieldFill,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(selected ? RCColor.accent : LoginPalette.fieldStroke, lineWidth: selected ? 1.5 : 1)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(preset.rawValue)，\(spec)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("settings.quality.\(preset.rawValue)")
+    }
+
+    private func codecTitle(_ codec: VideoCodec) -> String {
+        codec == .hevc ? "\(codec.label) · 推荐" : codec.label
+    }
+
+    private func codecDetail(_ codec: VideoCodec) -> String {
+        switch codec {
+        case .av1: "压缩效率最高、最省流量，需 A17 Pro / M3 及以上机型"
+        case .hevc: "画质更清晰、带宽更省，适合大多数场景"
+        case .h264: "兼容性最好，适合较旧的被控端"
+        }
+    }
+}
+
+struct ControlSettingsView: View {
+    @State private var input = InteractionPrefs.shared
+
+    private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+
+    var body: some View {
+        Form {
+            Section {
+                RCPageHeader(
+                    icon: .mouse,
+                    tint: RCTint.purple,
+                    message: "触控映射方式、指针手感与会话屏幕方向的默认值，会话中也可通过控制面板随时切换。"
+                )
+            }
+
+            Section {
+                HStack(spacing: 10) {
+                    touchModeCard(.trackpad, icon: .mouse, detail: "像笔记本触控板一样移动指针，适合精细操作")
+                    touchModeCard(.directTouch, icon: .cursor, detail: "手指点到哪里就点击哪里，上手更直接")
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12))
+            } header: {
+                Text("默认交互模式")
+            }
+
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("指针灵敏度")
+                        Spacer()
+                        Text(String(format: "%.2fx", input.pointerSensitivity))
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(RCColor.textSecondary)
+                    }
+                    Slider(value: $input.pointerSensitivity, in: 0.5...2.5, step: 0.05) {
+                        Text("指针灵敏度")
+                    } minimumValueLabel: {
+                        Text("慢").font(.caption).foregroundStyle(RCColor.textSecondary)
+                    } maximumValueLabel: {
+                        Text("快").font(.caption).foregroundStyle(RCColor.textSecondary)
+                    }
+                    .accessibilityIdentifier("settings.pointerSensitivity")
+                }
+                .padding(.vertical, 4)
+
+                Toggle(isOn: $input.naturalScroll) {
+                    RCSettingsLabel(title: "自然滚动方向", subtitle: "双指滑动时内容跟随手指移动，与 iOS 触屏一致")
+                }
+                .accessibilityIdentifier("settings.naturalScroll")
+
+                Toggle(isOn: $input.directSwipeScroll) {
+                    RCSettingsLabel(title: "直点触控单指滑动滚动", subtitle: "单指滑动直接滚动页面；按住稍作停顿再滑动为拖拽。关闭时单指滑动仅移动指针")
+                }
+                .accessibilityIdentifier("settings.directSwipeScroll")
+            } header: {
+                Text("指针与滚动")
+            }
+
+            Section {
+                if isPad {
+                    LabeledContent("屏幕方向", value: "横屏固定")
+                } else {
+                    segmentedRow("屏幕方向", selection: $input.orientation, options: SessionOrientation.allCases) { $0.label }
+                    segmentedRow("竖屏布局", selection: $input.portraitLayout, options: PortraitLayout.allCases) { $0.label }
+                }
+            } header: {
+                Text("会话屏幕")
+            } footer: {
+                Text(isPad
+                    ? "iPad 远控会话固定横屏显示。"
+                    : "「智能」布局在精密触控板模式下自动切换为上下分屏触控板，直点触控保持全屏。")
+            }
+        }
+        .rcGroupedPage()
+        .navigationTitle("操控方式")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func touchModeCard(_ mode: TouchInputMode, icon: RabbitIcon.Name, detail: String) -> some View {
+        let selected = input.touchMode == mode
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return Button {
+            guard !selected else { return }
+            UISelectionFeedbackGenerator().selectionChanged()
+            withAnimation(.snappy(duration: 0.2)) { input.touchMode = mode }
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top) {
+                    RCIconTile(icon: icon, tint: selected ? RCColor.accent : RCTint.slate, size: 36)
+                    Spacer(minLength: 4)
+                    ZStack {
+                        Circle()
+                            .strokeBorder(selected ? RCColor.accent : RCColor.textDisabled, lineWidth: 1.5)
+                        if selected {
+                            Circle()
+                                .fill(RCColor.accent)
+                                .padding(4)
+                        }
+                    }
+                    .frame(width: 20, height: 20)
+                }
+                Text(mode.label)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(RCColor.textPrimary)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(RCColor.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(selected ? RCColor.accent.opacity(0.08) : LoginPalette.fieldFill, in: shape)
+            .overlay {
+                shape.strokeBorder(selected ? RCColor.accent : LoginPalette.fieldStroke, lineWidth: selected ? 1.5 : 1)
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("settings.touchMode.\(mode.rawValue)")
+    }
+
+    private func segmentedRow<Option: Hashable>(
+        _ title: String,
+        selection: Binding<Option>,
+        options: [Option],
+        label: @escaping (Option) -> String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+            Picker(title, selection: selection) {
+                ForEach(options, id: \.self) { option in
+                    Text(label(option)).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+struct SessionSettingsView: View {
+    @State private var prefs = PrefsStore.shared
+    @State private var input = InteractionPrefs.shared
+
+    var body: some View {
+        Form {
+            Section {
+                RCPageHeader(
+                    icon: .remoteAssist,
+                    tint: RCTint.teal,
+                    message: "连接路由策略、传输加密与会话内的默认同步行为。"
+                )
+            }
+
+            Section {
                 Picker("默认连接模式", selection: $prefs.connectionMode) {
                     ForEach(ConnectionMode.allCases) { item in
-                        Text(item.label).tag(item).disabled(!item.isSupportedByCore)
+                        RCSettingsLabel(title: item.label, subtitle: routeDetail(item))
+                            .tag(item)
+                            .disabled(!item.isSupportedByCore)
                     }
                 }
+                .pickerStyle(.inline)
+                .labelsHidden()
                 .accessibilityIdentifier("settings.connectionMode")
-
-                NavigationLink {
-                    ProxySettingsView()
-                } label: {
-                    LabeledContent("出站网络代理", value: proxyStore.config.summaryText)
-                }
-                .accessibilityIdentifier("settings.proxy")
-            } header: { Text("网络与路由") } footer: {
+            } header: {
+                Text("连接路由")
+            } footer: {
                 if ConnectionMode.tcpRelay.isSupportedByCore {
                     Text("「自动路由」按局域网 → UDP P2P → TCP P2P → mTLS 中继四阶智能连接；启用代理时需使用「自动路由」或「强制 TCP 中继」。")
                 } else {
@@ -72,348 +329,137 @@ struct SettingsView: View {
             }
 
             Section {
-                Toggle("默认显示连接统计", isOn: $prefs.showHUD).accessibilityIdentifier("settings.showHUD")
-                Toggle("默认同步远端声音", isOn: $input.audioEnabledDefault)
-                Toggle("默认同步剪贴板", isOn: $input.clipboardEnabledDefault)
-            } header: { Text("会话默认行为") } footer: { Text("可在会话控制面板中随时切换。") }
-
-            Section {
-                Picker("默认交互模式", selection: $input.touchMode) {
-                    ForEach(TouchInputMode.allCases, id: \.self) { Text($0.label).tag($0) }
+                Toggle(isOn: $input.audioEnabledDefault) {
+                    RCSettingsLabel(title: "同步远端声音", subtitle: "在本机播放被控端的系统声音")
                 }
-                if UIDevice.current.userInterfaceIdiom == .pad {
-                    LabeledContent("屏幕方向", value: "横屏固定")
-                } else {
-                    Picker("默认屏幕方向", selection: $input.orientation) {
-                        ForEach(SessionOrientation.allCases, id: \.self) { Text($0.label).tag($0) }
-                    }
-                    Picker("默认竖屏布局", selection: $input.portraitLayout) {
-                        ForEach(PortraitLayout.allCases, id: \.self) { Text($0.label).tag($0) }
-                    }
+                .accessibilityIdentifier("settings.audioDefault")
+                Toggle(isOn: $input.clipboardEnabledDefault) {
+                    RCSettingsLabel(title: "同步剪贴板", subtitle: "在本机与被控端之间同步复制的文本")
                 }
-                HStack {
-                    Text("指针灵敏度")
-                    Slider(value: $input.pointerSensitivity, in: 0.5...2.5, step: 0.05)
-                    Text(String(format: "%.2fx", input.pointerSensitivity))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                Toggle("自然滚动方向", isOn: $input.naturalScroll)
-            } header: { Text("操控与屏幕") }
-
-            Section {
-                Toggle("默认开启加密连接 (mTLS)", isOn: $prefs.encryptConnection)
-                    .accessibilityIdentifier("settings.encryptConnection")
-                Toggle("远程结束后自动锁定被控端屏幕", isOn: $prefs.lockRemoteOnDisconnect)
-                    .accessibilityIdentifier("settings.lockOnDisconnect")
-                NavigationLink {
-                    AppLockSettingsView()
-                } label: {
-                    LabeledContent("客户端本地应用锁", value: AppLockStore.shared.isEnabled ? "已启用" : "未启用")
-                }
-                .accessibilityIdentifier("settings.appLock")
-            } header: { Text("安全与隐私") }
-
-            Section {
-                Toggle("调试日志输出（1 秒帧级对账）", isOn: debugLogBinding)
-                    .accessibilityIdentifier("settings.debugLog")
-
-                NavigationLink {
-                    DebugLogViewerView()
-                } label: {
-                    LabeledContent("查看与导出调试日志", value: DebugLogStore.formattedByteSize(logBytes))
-                }
-                .accessibilityIdentifier("settings.debugLogViewer")
+                .accessibilityIdentifier("settings.clipboardDefault")
             } header: {
-                Text("诊断与日志")
+                Text("会话默认行为")
             } footer: {
-                if debugStore.requiresRelaunchToFullyStopCoreLogger {
-                    Text("已关闭调试日志偏好；本次启动已激活的底层内核采样将在下次打开应用后完全停止。日志文件保存在「文件」App → RabbitControl → logs 目录。")
-                } else {
-                    Text("开启后按 1 秒周期记录网络打洞（Route C P2P）、码率调控与解码帧率对账日志（debug-client.log，单文件上限 16 MB 自动轮转），关闭时零写入开销。也可直接在系统「文件」App → RabbitControl → logs 目录访问。")
+                Text("可在会话控制面板中随时切换。")
+            }
+
+            Section {
+                Toggle(isOn: $prefs.encryptConnection) {
+                    RCSettingsLabel(title: "加密连接 (mTLS)", subtitle: "会话流量使用双向 TLS 证书校验加密传输")
                 }
+                .accessibilityIdentifier("settings.encryptConnection")
+                Toggle(isOn: $prefs.lockRemoteOnDisconnect) {
+                    RCSettingsLabel(title: "结束后锁定被控端屏幕", subtitle: "主动结束远程会话前自动锁定远端电脑")
+                }
+                .accessibilityIdentifier("settings.lockOnDisconnect")
+            } header: {
+                Text("安全")
             }
         }
-        .navigationTitle("远控默认设置")
+        .rcGroupedPage()
+        .navigationTitle("会话与连接")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            logBytes = DebugLogStore.totalLogBytes()
+    }
+
+    private func routeDetail(_ mode: ConnectionMode) -> String {
+        switch mode {
+        case .auto: "按网络状况自动选择局域网、P2P 或中继链路"
+        case .p2pOnly: "仅尝试局域网与 P2P 直连，不经服务器中继"
+        case .tcpRelay: "始终经服务器 TCP 中继，适合限制 UDP 的网络"
         }
     }
 }
 
-/// 控制端调试日志实时查看、复制、分享导出与清理页面。
-struct DebugLogViewerView: View {
-    @State private var debugStore = DebugLogStore.shared
-    @State private var tailText = ""
-    @State private var totalBytes: UInt64 = 0
-    @State private var logURLs: [URL] = []
-    @State private var confirmClear = false
+struct LocalDeviceSettingsView: View {
+    @State private var localDeviceName = LocalDeviceName.customName
+    private var runtime: RuntimeService { .shared }
+    private var lanService: LANDiscoveryService { .shared }
 
-    private var debugLogBinding: Binding<Bool> {
-        Binding(
-            get: { debugStore.isEnabled },
-            set: { newValue in
-                debugStore.setEnabled(newValue)
-                Task { await refreshSnapshot() }
-            }
-        )
+    private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+
+    private var ownCode: String? {
+        guard let id = runtime.deviceID?.replacingOccurrences(of: " ", with: ""), !id.isEmpty else { return nil }
+        return id
     }
 
-    var body: some View {
-        List {
-            Section {
-                Toggle("调试日志输出（1 秒帧级对账）", isOn: debugLogBinding)
-                    .accessibilityIdentifier("debugLog.toggle")
-
-                LabeledContent("日志文件大小", value: DebugLogStore.formattedByteSize(totalBytes))
-                    .font(.subheadline.monospacedDigit())
-
-                LabeledContent("存储位置", value: "文件 App / RabbitControl / logs")
-                    .font(.footnote)
-            } footer: {
-                Text("主日志文件名为 debug-client.log（超出 16 MB 自动轮转为 debug-client.log.1）。")
-            }
-
-            if !logURLs.isEmpty {
-                Section("导出与管理") {
-                    if let primaryURL = logURLs.first {
-                        ShareLink(item: primaryURL) {
-                            Label("分享导出 debug-client.log", rabbitIcon: .download)
-                        }
-                        .accessibilityIdentifier("debugLog.share")
-                    }
-
-                    Button {
-                        UIPasteboard.general.string = tailText
-                        ToastCenter.shared.show("已复制最近调试日志")
-                    } label: {
-                        Label("复制最近日志内容", rabbitIcon: .clipboard)
-                    }
-                    .disabled(tailText.isEmpty)
-                    .accessibilityIdentifier("debugLog.copy")
-
-                    Button(role: .destructive) {
-                        confirmClear = true
-                    } label: {
-                        Label("清空本地调试日志", rabbitIcon: .trash)
-                    }
-                    .accessibilityIdentifier("debugLog.clear")
-                }
-            }
-
-            Section {
-                if tailText.isEmpty {
-                    Text(debugStore.isEnabled ? "已开启日志记录，建立远控连接后将在此实时刷新 1 秒对账日志…" : "当前暂无调试日志。开启上方开关并连接远端设备后自动记录。")
-                        .font(.footnote)
-                        .foregroundStyle(RCColor.textSecondary)
-                        .padding(.vertical, 8)
-                } else {
-                    ScrollView(.horizontal, showsIndicators: true) {
-                        Text(tailText)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(RCColor.textPrimary)
-                            .textSelection(.enabled)
-                            .padding(.vertical, 4)
-                    }
-                }
-            } header: {
-                Text("最新日志预览（实时刷新）")
-            }
-        }
-        .navigationTitle("调试日志")
-        .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("清空全部本地调试日志？", isPresented: $confirmClear, titleVisibility: .visible) {
-            Button("清空日志", role: .destructive) {
-                DebugLogStore.clearLogs()
-                tailText = ""
-                totalBytes = 0
-                logURLs = []
-                ToastCenter.shared.show("已清空调试日志")
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .task {
-            while !Task.isCancelled {
-                await refreshSnapshot()
-                try? await Task.sleep(for: .seconds(1))
-            }
-        }
-    }
-
-    private func refreshSnapshot() async {
-        let snapshot = await Task.detached(priority: .utility) {
-            let bytes = DebugLogStore.totalLogBytes()
-            let urls = DebugLogStore.existingLogFileURLs()
-            let tail = DebugLogStore.readTailText(maxBytes: 32 * 1024)
-            return (bytes, urls, tail)
-        }.value
-        totalBytes = snapshot.0
-        logURLs = snapshot.1
-        tailText = snapshot.2
-    }
-}
-
-/// 出站网络代理配置页（支持直连、系统代理、手动 HTTP CONNECT / SOCKS5 代理）。
-struct ProxySettingsView: View {
-    var embeddedInSplit = false
-    @Environment(\.dismiss) private var dismiss
-    @State private var mode: ProxyConfigStore.Mode
-    @State private var proxyProtocol: ProxyConfigStore.ProxyProtocol
-    @State private var host: String
-    @State private var portText: String
-    @State private var username: String
-    @State private var password: String
-    @State private var isSaving = false
-    @State private var uiError: RCUiError?
-
-    init(embeddedInSplit: Bool = false) {
-        self.embeddedInSplit = embeddedInSplit
-        let current = ProxyConfigStore.shared.config
-        _mode = State(initialValue: current.mode)
-        _proxyProtocol = State(initialValue: current.proxyProtocol)
-        _host = State(initialValue: current.host)
-        _portText = State(initialValue: String(current.port))
-        _username = State(initialValue: current.username)
-        _password = State(initialValue: current.password)
-    }
-
-    private var manualValidationMessage: String? {
-        guard mode == .manual else { return nil }
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedHost.isEmpty {
-            return "请输入代理服务器主机名或 IP。"
-        }
-        if trimmedHost.contains(where: { $0.isWhitespace || "/?#@".contains($0) }) {
-            return "代理主机只填域名或 IP，不含协议前缀或路径。"
-        }
-        guard let port = UInt16(portText), port > 0 else {
-            return "代理端口须为 1–65535 的整数。"
-        }
-        if !password.isEmpty && username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "填写代理密码时需同时提供用户名。"
-        }
-        return nil
-    }
-
-    private var canSave: Bool {
-        !isSaving && manualValidationMessage == nil
-    }
+    private var signal: (text: String, tone: RCStatusChip.Tone) { runtime.signalStatus }
 
     var body: some View {
         Form {
             Section {
-                Picker("代理模式", selection: $mode) {
-                    ForEach(ProxyConfigStore.Mode.allCases) { item in
-                        Text(item.label).tag(item)
-                    }
-                }
-                .accessibilityIdentifier("proxy.mode")
-            } footer: {
-                Text("更改代理后，活跃信令连接会自动重连并切换至新网络路径。")
-            }
-
-            if mode == .manual {
-                Section("代理服务器") {
-                    Picker("代理协议", selection: $proxyProtocol) {
-                        ForEach(ProxyConfigStore.ProxyProtocol.allCases) { proto in
-                            Text(proto.label).tag(proto)
-                        }
-                    }
-                    .accessibilityIdentifier("proxy.protocol")
-
-                    TextField("服务器主机名或 IP", text: $host)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityIdentifier("proxy.host")
-
-                    LabeledContent("端口") {
-                        TextField("7890", text: $portText)
-                            .keyboardType(.numberPad)
-                            .multilineTextAlignment(.trailing)
-                            .accessibilityIdentifier("proxy.port")
-                    }
-                }
-
-                Section {
-                    TextField("用户名（选填）", text: $username)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityIdentifier("proxy.username")
-                    SecureField("密码（选填）", text: $password)
-                        .textContentType(.password)
-                        .accessibilityIdentifier("proxy.password")
-                } header: {
-                    Text("代理认证")
-                } footer: {
-                    if let manualValidationMessage {
-                        Text(manualValidationMessage).foregroundStyle(RCColor.danger)
-                    } else {
-                        Text("代理密码仅加密保存在本机系统钥匙串中，不会明文落盘。")
-                    }
-                }
-            }
-
-            if let uiError {
-                Section {
-                    RCInlineErrorView(error: uiError, onDismiss: {
-                        self.uiError = nil
-                    })
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
+                RCPageHeader(
+                    icon: isPad ? .tablet : .phone,
+                    tint: RCTint.blue,
+                    message: "这台 \(UIDevice.current.model) 登录账号后注册的名称与身份信息。iOS 设备仅作为控制端，不能被远程控制。"
+                ) {
+                    RCStatusChip(text: signal.text, tone: signal.tone, pulsing: signal.tone == .warning)
                 }
             }
 
             Section {
-                Button {
-                    save()
-                } label: {
-                    HStack {
-                        Spacer()
-                        if isSaving {
-                            ProgressView().padding(.trailing, 6)
+                HStack(spacing: 8) {
+                    TextField(LocalDeviceName.defaultName, text: $localDeviceName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .onChange(of: localDeviceName) { _, newValue in
+                            if newValue.count > LocalDeviceName.maxLength {
+                                localDeviceName = String(newValue.prefix(LocalDeviceName.maxLength))
+                            }
+                            LocalDeviceName.customName = localDeviceName
                         }
-                        Text(isSaving ? "正在应用…" : "保存并应用")
-                            .fontWeight(.semibold)
-                        Spacer()
+                        .accessibilityIdentifier("settings.localDeviceName")
+                    Text("\(localDeviceName.count)/\(LocalDeviceName.maxLength)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(RCColor.textDisabled)
+                }
+            } header: {
+                Text("本机设备名称")
+            } footer: {
+                Text("显示在账号设备列表与局域网发现中，留空使用「\(LocalDeviceName.defaultName)」。修改后在下次登录或信令重新连接时生效。")
+            }
+
+            Section {
+                LabeledContent("本机设备码") {
+                    if let ownCode {
+                        Button {
+                            UIPasteboard.general.string = ownCode
+                            ToastCenter.shared.show("已复制本机码")
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(AssistView.display(ownCode))
+                                    .font(.body.monospacedDigit())
+                                RabbitIcon(.clipboard, size: 14)
+                            }
+                            .foregroundStyle(RCColor.accent)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("复制本机设备码 \(AssistView.display(ownCode))")
+                        .accessibilityIdentifier("localDevice.copyCode")
+                    } else {
+                        Text("等待信令分配")
+                            .foregroundStyle(RCColor.textSecondary)
                     }
                 }
-                .disabled(!canSave)
-                .accessibilityIdentifier("proxy.save")
+                LabeledContent("设备型号", value: "\(UIDevice.current.model) · iOS \(UIDevice.current.systemVersion)")
+                LabeledContent("局域网发现") {
+                    if lanService.localNetworkPermissionDenied, let url = URL(string: UIApplication.openSettingsURLString) {
+                        Link("未授权，前往设置", destination: url)
+                            .foregroundStyle(RCColor.warning)
+                    } else {
+                        Text("已允许")
+                            .foregroundStyle(RCColor.textSecondary)
+                    }
+                }
+            } header: {
+                Text("身份与网络")
+            } footer: {
+                Text("同一局域网内的账号设备会通过 Bonjour 自动发现，并优先使用低延迟的 LAN 直连。")
             }
         }
+        .rcGroupedPage()
         .scrollDismissesKeyboard(.interactively)
-        .navigationTitle("网络代理")
+        .navigationTitle("本机设备")
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: mode) { uiError = nil }
-        .onChange(of: proxyProtocol) { uiError = nil }
-        .onChange(of: host) { uiError = nil }
-        .onChange(of: portText) { uiError = nil }
-    }
-
-    private func save() {
-        guard canSave else { return }
-        let resolvedPort = UInt16(portText) ?? 7890
-        let draft = ProxyConfigStore.Config(
-            mode: mode,
-            proxyProtocol: proxyProtocol,
-            host: host.trimmingCharacters(in: .whitespacesAndNewlines),
-            port: resolvedPort,
-            username: username.trimmingCharacters(in: .whitespacesAndNewlines),
-            password: password
-        )
-        isSaving = true
-        uiError = nil
-        Task {
-            do {
-                try await ProxyConfigStore.shared.apply(draft)
-                ToastCenter.shared.show("网络代理设置已生效")
-                if !embeddedInSplit { dismiss() }
-            } catch {
-                uiError = RCUiErrorCodec.fromError(error, fallbackCode: RCErrorCodes.validationInvalidConfig)
-            }
-            isSaving = false
-        }
     }
 }

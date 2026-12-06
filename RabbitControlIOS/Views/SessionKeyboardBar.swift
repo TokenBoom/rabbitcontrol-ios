@@ -115,6 +115,7 @@ struct IMECapableKeyCaptureField: UIViewRepresentable {
         var onDesktopHardwareKey: ((UInt16, [UInt16]) -> Void)?
         var onTerminalControlSequence: ((String) -> Void)?
         var onFocusChanged: ((Bool) -> Void)?
+        private let keyRepeater = HardwareKeyRepeater()
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -141,6 +142,7 @@ struct IMECapableKeyCaptureField: UIViewRepresentable {
         }
 
         override func resignFirstResponder() -> Bool {
+            keyRepeater.cancel()
             let ok = super.resignFirstResponder()
             if ok { onFocusChanged?(false) }
             return ok
@@ -190,8 +192,12 @@ struct IMECapableKeyCaptureField: UIViewRepresentable {
                     unhandled.insert(press)
                     continue
                 }
+                let repeats = RemoteHardwareKeyMap.repeatsWhileTyping(key.keyCode)
                 if let onTerminalControlSequence, let seq = Self.terminalSequence(for: key) {
                     onTerminalControlSequence(seq)
+                    if repeats {
+                        keyRepeater.begin(key.keyCode) { [weak self] in self?.onTerminalControlSequence?(seq) }
+                    }
                     continue
                 }
                 if let onDesktopHardwareKey {
@@ -199,6 +205,13 @@ struct IMECapableKeyCaptureField: UIViewRepresentable {
                     let isSpecial = RemoteHardwareKeyMap.specialScancode(for: key.keyCode) != nil
                     if (hasCommandOrCtrlOrAlt || isSpecial),
                        RemoteHardwareKeyMap.forward(key: key, sendTap: onDesktopHardwareKey) {
+                        if repeats {
+                            // 方向键、向前删除与翻页键按住连发（外接键盘的按键事件本身不会重复）
+                            keyRepeater.begin(key.keyCode) { [weak self] in
+                                guard let handler = self?.onDesktopHardwareKey else { return }
+                                _ = RemoteHardwareKeyMap.forward(key: key, sendTap: handler)
+                            }
+                        }
                         continue
                     }
                 }
@@ -207,6 +220,18 @@ struct IMECapableKeyCaptureField: UIViewRepresentable {
             if !unhandled.isEmpty {
                 super.pressesBegan(unhandled, with: event)
             }
+        }
+
+        override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            for press in presses {
+                if let key = press.key { keyRepeater.end(key.keyCode) }
+            }
+            super.pressesEnded(presses, with: event)
+        }
+
+        override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            keyRepeater.cancel()
+            super.pressesCancelled(presses, with: event)
         }
 
         private static func terminalSequence(for key: UIKey) -> String? {
@@ -235,13 +260,16 @@ struct IMECapableKeyCaptureField: UIViewRepresentable {
     }
 }
 
-/// 会话内键盘扩展条:修饰键单击单次/双击自锁(同步作用于键鼠点击与拖拽)、常用键与双平台组合键一键发送,软键盘支持中文预输入与原生退格。
+/// 会话内键盘扩展条：修饰键单击单次 / 双击锁定（同步作用于键鼠点击与拖拽），常用键、方向键、F 键与组合键分页切换，
+/// 退格与方向键长按连发；软键盘支持中文预输入与原生退格。
 struct SessionKeyboardBar: View {
     var session: SessionService
-    @Binding var expanded: Bool
+    @Binding var typing: Bool
     var stageWidth: CGFloat = 0
     var deviceKind: Device.Kind? = nil
-    @State private var typing = false
+    var onClose: () -> Void = {}
+
+    @State private var input = InteractionPrefs.shared
     @Environment(\.verticalSizeClass) private var verticalClass
 
     static let sentinel = "\u{200B}"
@@ -252,7 +280,7 @@ struct SessionKeyboardBar: View {
         case text(String)
     }
 
-    /// 解析隐藏输入框的文本变化,利用零宽哨兵准确识别软键盘退格。
+    /// 解析隐藏输入框的文本变化，利用零宽哨兵准确识别软键盘退格。
     static func parseSoftInput(_ newValue: String) -> SoftKeyEvent {
         if newValue == sentinel { return .none }
         if newValue.isEmpty { return .backspace }
@@ -264,103 +292,52 @@ struct SessionKeyboardBar: View {
         return cleaned.isEmpty ? .backspace : .text(cleaned)
     }
 
-    private var isLandscape: Bool {
-        RCLayout.prefersSingleRowKeyboardBar(
-            verticalSizeClass: verticalClass,
-            availableWidth: stageWidth
-        )
+    private var singleRow: Bool {
+        RCLayout.prefersSingleRowKeyboardBar(verticalSizeClass: verticalClass, availableWidth: stageWidth)
     }
+
+    private var keyHeight: CGFloat { singleRow ? 32 : 36 }
 
     private var prefersPC: Bool {
         session.prefersPCShortcuts(deviceKind: deviceKind)
     }
 
-    private var mods: [(String, String, UInt16)] {
-        prefersPC
-            ? [
-                ("⌃", "Control", 0x1d),
-                ("⊞", "Windows", 0xe05b),
-                ("⌥", "Alt", 0x38),
-                ("⇧", "Shift", 0x2a),
-            ]
-            : [
-                ("⌘", "Command", 0xe05b),
-                ("⌃", "Control", 0x1d),
-                ("⌥", "Option", 0x38),
-                ("⇧", "Shift", 0x2a),
-            ]
-    }
-
-    private let primaryKeys: [(String, String, UInt16)] = [
-        ("Esc", "Escape", 1),
-        ("Tab", "Tab", 0x0f),
-        ("⌫", "退格", 0x0e),
-        ("⏎", "回车", 0x1c),
-        ("空格", "空格", 0x39),
-        ("Del", "向前删除", 0xe053),
-    ]
-    private let arrowAndFnKeys: [(String, String, UInt16)] = [
-        ("←", "左方向键", 0xe04b),
-        ("↑", "上方向键", 0xe048),
-        ("↓", "下方向键", 0xe050),
-        ("→", "右方向键", 0xe04d),
-        ("Home", "Home", 0xe047),
-        ("End", "End", 0xe04f),
-        ("PgUp", "Page Up", 0xe049),
-        ("PgDn", "Page Down", 0xe051),
-        ("F5", "F5", 0x3f),
-        ("F11", "F11", 0x57),
-    ]
-
-    private var combos: [(String, UInt16, [UInt16])] {
-        if prefersPC {
-            return [
-                ("⌃C", 0x2e, [0x1d]),
-                ("⌃V", 0x2f, [0x1d]),
-                ("⌃Z", 0x2c, [0x1d]),
-                ("⌃A", 0x1e, [0x1d]),
-                ("⌥Tab", 0x0f, [0x38]),
-                ("⊞D", 0x20, [0xe05b]),
-                ("⌃⇧Esc", 0x01, [0x1d, 0x2a]),
-            ]
-        }
-        return [
-            ("⌘Space", 0x39, [0xe05b]),
-            ("⌘C", 0x2e, [0xe05b]),
-            ("⌘V", 0x2f, [0xe05b]),
-            ("⌘Z", 0x2c, [0xe05b]),
-            ("⌘A", 0x1e, [0xe05b]),
-            ("⌘Tab", 0x0f, [0xe05b]),
-            ("⌃C", 0x2e, [0x1d]),
-        ]
-    }
-
-    private var activeModifierSymbols: String {
-        mods.compactMap { session.modifierLatch.mode(for: $0.2) != nil ? $0.0 : nil }.joined()
-    }
-
     var body: some View {
-        VStack(spacing: isLandscape ? 4 : 6) {
-            if expanded {
-                if isLandscape {
-                    landscapeStrip
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+        VStack(spacing: 0) {
+            Group {
+                if singleRow {
+                    HStack(spacing: 6) {
+                        typingButton
+                        divider
+                        modifierKeys
+                        divider
+                        pageButton
+                        pageKeys
+                        divider
+                        closeButton
+                    }
                 } else {
-                    portraitPanel
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    VStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            typingButton
+                            divider
+                            modifierKeys
+                            Spacer(minLength: 4)
+                            pageButton
+                            closeButton
+                        }
+                        pageKeys
+                    }
                 }
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, singleRow ? 7 : 9)
+
             IMECapableKeyCaptureField(
                 isFocused: $typing,
-                onCommitText: { chunk in
-                    handleTypedChunk(chunk)
-                },
-                onBackspace: {
-                    tap(0x0e)
-                },
-                onReturn: {
-                    tap(0x1c)
-                },
+                onCommitText: handleTypedChunk,
+                onBackspace: { session.tapKey(RemoteScancode.backspace) },
+                onReturn: { session.tapKey(RemoteScancode.enter) },
                 onDesktopHardwareKey: { scancode, extraMods in
                     session.tapKey(scancode, modifiers: extraMods)
                 }
@@ -368,213 +345,220 @@ struct SessionKeyboardBar: View {
             .frame(width: 1, height: 1)
             .opacity(0.01)
             .allowsHitTesting(false)
-
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                withAnimation(.easeOut(duration: 0.18)) { expanded.toggle() }
-                if !expanded {
-                    typing = false
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    RabbitIcon(.keyboard, size: isLandscape ? 13 : 15)
-                    if !activeModifierSymbols.isEmpty {
-                        Text(activeModifierSymbols)
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(RCColor.accent)
-                    }
-                    RabbitIcon(expanded ? .chevronDown : .chevronUp, size: 11)
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, isLandscape ? 14 : 16)
-                .frame(minWidth: isLandscape ? 64 : 76, minHeight: isLandscape ? 25 : 30)
-                .background(RCColor.hudBg, in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 1)
-                }
-            }
-            .accessibilityLabel(expanded ? "收起键盘扩展条" : "展开键盘扩展条")
-            .accessibilityIdentifier("sessionbar.toggle")
-        }
-    }
-
-    private var landscapeStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                typingButton(height: 30)
-                barDivider(height: 18)
-                ForEach(mods, id: \.2) { modButton($0, width: 34, height: 30) }
-                barDivider(height: 18)
-                ForEach(primaryKeys, id: \.2) { keyButton($0, height: 30) }
-                barDivider(height: 18)
-                ForEach(arrowAndFnKeys, id: \.2) { keyButton($0, height: 30) }
-                barDivider(height: 18)
-                ForEach(combos, id: \.0) { comboButton($0, height: 30) }
-            }
-            .padding(.horizontal, 10)
-        }
-        .padding(.vertical, 6)
-        .background(RCColor.hudBg, in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 1)
-        }
-        .shadow(color: .black.opacity(0.24), radius: 10, y: 3)
-        .frame(maxWidth: 860)
-        .safeAreaPadding(.horizontal, 14)
-    }
-
-    private var portraitPanel: some View {
-        VStack(spacing: 7) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    typingButton(height: 34)
-                    barDivider(height: 20)
-                    ForEach(mods, id: \.2) { modButton($0, width: 38, height: 34) }
-                    barDivider(height: 20)
-                    ForEach(primaryKeys, id: \.2) { keyButton($0, height: 34) }
-                }
-                .padding(.horizontal, 10)
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(arrowAndFnKeys, id: \.2) { keyButton($0, height: 33) }
-                    barDivider(height: 18)
-                    ForEach(combos, id: \.0) { comboButton($0, height: 33) }
-                }
-                .padding(.horizontal, 10)
-            }
-        }
-        .padding(.vertical, 9)
-        .background(RCColor.hudBg, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-        }
-        .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
-        .padding(.horizontal, 10)
-    }
-
-    private func barDivider(height: CGFloat) -> some View {
-        Divider().frame(height: height).overlay(.white.opacity(0.22))
-    }
-
-    private func modButton(_ mod: (String, String, UInt16), width: CGFloat, height: CGFloat) -> some View {
-        let mode = session.modifierLatch.mode(for: mod.2)
-        return Button {
-            UISelectionFeedbackGenerator().selectionChanged()
-            session.toggleModifier(mod.2)
-        } label: {
-            ZStack(alignment: .bottom) {
-                Text(mod.0)
-                    .font(isLandscape ? .subheadline.bold() : .headline)
-                    .frame(width: width, height: height)
-                if mode != nil {
-                    Capsule()
-                        .fill(mode == .locked ? Color.white : RCColor.accent)
-                        .frame(width: mode == .locked ? 12 : 5, height: 2.5)
-                        .padding(.bottom, 3)
-                }
-            }
-            .background(
-                mode == .locked
-                    ? RCColor.accent
-                    : (mode == .sticky ? RCColor.accent.opacity(0.32) : Color.white.opacity(0.13)),
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(mode == .sticky ? RCColor.accent : .white.opacity(0.08), lineWidth: 1)
-            }
+            .accessibilityHidden(true)
         }
         .foregroundStyle(.white)
-        .accessibilityLabel("\(mod.1)\(mode == .locked ? "，已锁定" : (mode == .sticky ? "，单次生效" : ""))")
+        .sessionChrome(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .frame(maxWidth: 920)
+        .padding(.horizontal, 10)
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sessionbar")
     }
 
-    private func typingButton(height: CGFloat) -> some View {
+    private var divider: some View {
+        Rectangle()
+            .fill(SessionChrome.hairline)
+            .frame(width: 1, height: keyHeight - 14)
+    }
+
+    // MARK: 软键盘与关闭
+
+    private var typingButton: some View {
         Button {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             typing.toggle()
         } label: {
-            HStack(spacing: 4) {
-                RabbitIcon(.keyboard, size: 14)
-                Text(typing ? "收键盘" : "打字")
+            HStack(spacing: 5) {
+                RabbitIcon(.keyboard, size: 15)
+                Text(typing ? "收起" : "打字")
+                    .font(.subheadline.weight(.semibold))
             }
-            .font(isLandscape ? .caption.bold() : .subheadline.weight(.medium))
-            .frame(height: height)
-            .padding(.horizontal, 9)
-            .background(typing ? RCColor.accent : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(.white.opacity(0.08), lineWidth: 1)
-            }
+            .padding(.horizontal, 10)
+            .frame(height: keyHeight)
+            .background(typing ? RCColor.accent : SessionChrome.controlStrong, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .foregroundStyle(.white)
+        .buttonStyle(SessionPressStyle())
+        .accessibilityLabel(typing ? "收起系统键盘" : "打开系统键盘输入文字")
         .accessibilityIdentifier("sessionbar.typing")
     }
 
-    private func keyButton(_ key: (String, String, UInt16), height: CGFloat) -> some View {
+    private var closeButton: some View {
         Button {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            tap(key.2)
+            onClose()
         } label: {
-            Text(key.0)
-                .font(isLandscape ? .caption.bold() : .subheadline.weight(.medium))
-                .frame(minWidth: isLandscape ? 32 : 36, minHeight: height)
-                .padding(.horizontal, isLandscape ? 5 : 6)
-                .background(Color.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(.white.opacity(0.07), lineWidth: 1)
-                }
+            RabbitIcon(.close, size: 12)
+                .foregroundStyle(SessionChrome.secondaryText)
+                .frame(width: 30, height: keyHeight)
+                .contentShape(Rectangle())
         }
-        .foregroundStyle(.white)
-        .accessibilityLabel(key.1)
+        .buttonStyle(SessionPressStyle())
+        .accessibilityLabel("关闭键盘扩展条")
+        .accessibilityIdentifier("sessionbar.close")
     }
 
-    private func comboButton(_ combo: (String, UInt16, [UInt16]), height: CGFloat) -> some View {
-        Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            session.tapKey(combo.1, modifiers: combo.2)
+    // MARK: 修饰键
+
+    private var modifierKeys: some View {
+        HStack(spacing: 5) {
+            ForEach(RemoteModifierKey.ordered(prefersPC: prefersPC)) { modifier in
+                modifierButton(modifier)
+            }
+        }
+    }
+
+    private func modifierButton(_ modifier: RemoteModifierKey) -> some View {
+        let mode = session.modifierLatch.mode(for: modifier.scancode)
+        return Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            session.toggleModifier(modifier.scancode)
         } label: {
-            Text(combo.0)
-                .font((isLandscape ? Font.caption : Font.subheadline).monospaced().weight(.medium))
-                .frame(minWidth: isLandscape ? 42 : 48, minHeight: height)
-                .padding(.horizontal, 6)
-                .background(RCColor.accent.opacity(0.20), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            Text(modifier.symbol)
+                .font(.system(size: singleRow ? 15 : 17, weight: .semibold))
+                .frame(width: singleRow ? 34 : 38, height: keyHeight)
+                .background(
+                    mode == .locked ? RCColor.accent : (mode == .sticky ? RCColor.accent.opacity(0.32) : SessionChrome.control),
+                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                )
                 .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(RCColor.accent.opacity(0.35), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(mode == .sticky ? RCColor.accent : Color.clear, lineWidth: 1)
+                }
+                .overlay(alignment: .bottom) {
+                    if let mode {
+                        Capsule()
+                            .fill(mode == .locked ? Color.white : RCColor.accent)
+                            .frame(width: mode == .locked ? 14 : 5, height: 2.5)
+                            .padding(.bottom, 3)
+                    }
                 }
         }
-        .foregroundStyle(.white)
+        .buttonStyle(SessionPressStyle())
+        .accessibilityLabel(modifier.name)
+        .accessibilityValue(mode == .locked ? "已锁定" : (mode == .sticky ? "单次生效" : "未按下"))
+        .accessibilityHint("轻点单次生效，连按两次锁定")
+        .accessibilityIdentifier("sessionbar.mod.\(modifier.name)")
+    }
+
+    // MARK: 分页按键
+
+    private var pageButton: some View {
+        Menu {
+            Picker("按键分页", selection: $input.keyboardPage) {
+                ForEach(SessionKeyPage.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 3) {
+                Text(input.keyboardPage.label)
+                    .font(.caption.weight(.semibold))
+                RabbitIcon(.chevronDown, size: 9)
+            }
+            .padding(.horizontal, 9)
+            .frame(minWidth: 58, minHeight: keyHeight)
+            .background(SessionChrome.controlStrong, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+        } primaryAction: {
+            UISelectionFeedbackGenerator().selectionChanged()
+            let pages = SessionKeyPage.allCases
+            let index = pages.firstIndex(of: input.keyboardPage) ?? 0
+            withAnimation(.snappy(duration: 0.18)) {
+                input.keyboardPage = pages[(index + 1) % pages.count]
+            }
+        }
+        .menuOrder(.fixed)
+        .menuIndicator(.hidden)
+        .accessibilityLabel("按键分页，当前为\(input.keyboardPage.label)")
+        .accessibilityHint("轻点切换到下一页，长按选择分页")
+        .accessibilityIdentifier("sessionbar.page")
+    }
+
+    private var pageKeys: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                if input.keyboardPage == .shortcuts {
+                    ForEach(RemoteShortcut.all(prefersPC: prefersPC)) { shortcut in
+                        shortcutButton(shortcut)
+                    }
+                } else {
+                    ForEach(RemoteKeyCap.keys(for: input.keyboardPage)) { key in
+                        keyButton(key)
+                    }
+                }
+            }
+            .padding(.horizontal, singleRow ? 2 : 0)
+        }
+        .scrollClipDisabled(false)
+        .frame(height: keyHeight)
+        .id(input.keyboardPage)
+        .transition(.opacity)
+    }
+
+    private func keyCap(_ title: String, pressed: Bool) -> some View {
+        Text(title)
+            .font(singleRow ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+            .frame(minWidth: singleRow ? 38 : 42, minHeight: keyHeight)
+            .background(pressed ? SessionChrome.controlStrong : SessionChrome.control, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    @ViewBuilder private func keyButton(_ key: RemoteKeyCap) -> some View {
+        if key.repeats {
+            SessionRepeatButton(action: { send(key.scancode) }) { pressed in
+                keyCap(key.title, pressed: pressed)
+            }
+            .accessibilityLabel(key.spokenName)
+            .accessibilityHint("按住连续发送")
+            .accessibilityIdentifier("sessionbar.key.\(key.title)")
+        } else {
+            Button {
+                send(key.scancode)
+            } label: {
+                keyCap(key.title, pressed: false)
+            }
+            .buttonStyle(SessionPressStyle())
+            .accessibilityLabel(key.spokenName)
+            .accessibilityIdentifier("sessionbar.key.\(key.title)")
+        }
+    }
+
+    private func shortcutButton(_ shortcut: RemoteShortcut) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            session.tapKey(shortcut.key, modifiers: shortcut.modifiers)
+        } label: {
+            HStack(spacing: 5) {
+                Text(shortcut.title)
+                    .font(.caption.weight(.semibold))
+                Text(shortcut.keys)
+                    .font(.caption2.monospaced().weight(.medium))
+                    .foregroundStyle(SessionChrome.highlight)
+            }
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .frame(minHeight: keyHeight)
+            .background(RCColor.accent.opacity(0.2), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(RCColor.accent.opacity(0.35), lineWidth: 1)
+            }
+        }
+        .buttonStyle(SessionPressStyle())
+        .accessibilityLabel("\(shortcut.title)，\(shortcut.keys)")
+        .accessibilityIdentifier("sessionbar.combo.\(shortcut.title)")
+    }
+
+    private func send(_ scancode: UInt16) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        session.tapKey(scancode)
     }
 
     private func handleTypedChunk(_ chunk: String) {
-        var unsupportedBuffer = ""
-        for ch in chunk {
-            if ch == "\n" || ch == "\r" {
-                tap(0x1c)
-            } else if let strokes = RemoteKeys.strokes(for: String(ch)) {
-                for stroke in strokes {
-                    session.tapKey(stroke.key, modifiers: stroke.shift ? [0x2a] : [])
-                }
-            } else {
-                unsupportedBuffer.append(ch)
-            }
+        // 英文按键与中文等剪贴板粘贴片段按原始顺序依次发送
+        if session.typeText(chunk, prefersPC: prefersPC) == .clipboardDisabled {
+            ToastCenter.shared.show("中文与特殊字符需先在「控制中心 → 剪贴板」开启同步后才能输入")
         }
-        if !unsupportedBuffer.isEmpty {
-            let pasteMod: UInt16 = prefersPC ? 0x1d : 0xe05b
-            let pasteHint = prefersPC ? "Ctrl+V" : "⌘V"
-            if session.clipboardEnabled, session.sendClipboard(unsupportedBuffer) {
-                ToastCenter.shared.show("中文/特殊文本已同步至远端剪贴板，可按 \(pasteHint) 粘贴")
-                _ = pasteMod
-            } else {
-                ToastCenter.shared.show("中文请先在「控制 → 文本剪贴板」开启同步后自动传输")
-            }
-        }
-    }
-
-    private func tap(_ key: UInt16) {
-        session.tapKey(key)
     }
 }

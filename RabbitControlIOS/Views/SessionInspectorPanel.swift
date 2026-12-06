@@ -1,7 +1,8 @@
 import SwiftUI
 import UIKit
 
-/// iPad 宽屏远控会话右侧并排抽屉：支持不遮挡远端桌面画面，同屏切换「会话控制 / 终端 / 文件传输 / 端口映射 / 远程键盘」。
+/// 会话控制中心的侧边面板：iPad 宽屏与远端画面并排显示，iPhone 横屏作为右侧抽屉浮于画面之上。
+/// 同屏切换「控制 / 终端 / 文件 / 端口 / 键盘」，控制标签内可进入各分类二级页。
 struct SessionInspectorPanel: View {
     enum InspectorTab: String, CaseIterable, Identifiable {
         case hub
@@ -22,6 +23,16 @@ struct SessionInspectorPanel: View {
             }
         }
 
+        var headerTitle: String {
+            switch self {
+            case .hub: "控制中心"
+            case .terminal: "远程终端"
+            case .files: "文件传输"
+            case .portMapping: "端口映射"
+            case .keyboard: "远程键盘"
+            }
+        }
+
         var icon: RabbitIcon.Name {
             switch self {
             case .hub: .settings
@@ -32,12 +43,13 @@ struct SessionInspectorPanel: View {
             }
         }
 
-        init(quickTool: DeviceDetailView.QuickTool?) {
-            switch quickTool {
+        init(route: SessionControlRoute?) {
+            switch route {
             case .terminal: self = .terminal
             case .files: self = .files
             case .portMapping: self = .portMapping
-            case .hub, nil: self = .hub
+            case .keyboard: self = .keyboard
+            default: self = .hub
             }
         }
     }
@@ -45,25 +57,26 @@ struct SessionInspectorPanel: View {
     var session: SessionService
     var device: Device
     var watchOnly: Bool
-    @Binding var showMouseTools: Bool
-    var initialTool: DeviceDetailView.QuickTool?
+    var startedAt: Date = .now
+    @Binding var keyboardVisible: Bool
+    var request = SessionControlRequest()
     var onSwitchConnectionMode: ((ConnectionMode) -> Void)? = nil
     var onReplayGuide: (() -> Void)?
     var onClosePanel: () -> Void
     var onExitSession: () -> Void
 
     @State private var selectedTab: InspectorTab = .hub
+    @State private var hubRequest = SessionControlRequest()
     @State private var confirmExit = false
 
     private var effectiveWatchOnly: Bool { watchOnly || session.effectiveWatchOnly }
 
     var body: some View {
         VStack(spacing: 0) {
-            inspectorHeader
+            header
 
             if !effectiveWatchOnly {
-                inspectorTabStrip
-                RCColor.divider.frame(height: 0.5)
+                tabStrip
             }
 
             Group {
@@ -72,67 +85,30 @@ struct SessionInspectorPanel: View {
                         session: session,
                         device: device,
                         watchOnly: watchOnly,
-                        showMouseTools: $showMouseTools,
-                        initialTool: nil,
+                        startedAt: startedAt,
+                        keyboardVisible: $keyboardVisible,
+                        request: hubRequest,
                         embeddedInInspector: true,
-                        onSelectInspectorTool: { tool in
+                        onSelectInspectorTool: { route in
                             withAnimation(.snappy(duration: 0.18)) {
-                                selectedTab = InspectorTab(quickTool: tool)
-                            }
-                        },
-                        onSelectKeyboardInspector: {
-                            withAnimation(.snappy(duration: 0.18)) {
-                                selectedTab = .keyboard
+                                selectedTab = InspectorTab(route: route)
                             }
                         },
                         onSwitchConnectionMode: onSwitchConnectionMode,
                         onReplayGuide: onReplayGuide,
+                        onClose: onClosePanel,
                         onExit: onExitSession
                     )
                 } else {
                     NavigationStack {
-                        Group {
-                            switch selectedTab {
-                            case .terminal:
-                                if session.toolPermissions.allowTerminal {
-                                    TerminalView()
-                                        .modifier(ConnectedTool(session: session))
-                                } else {
-                                    forbiddenToolPlaceholder(title: "远程终端已禁用")
-                                }
-                            case .files:
-                                if session.toolPermissions.allowFileTransfer {
-                                    FileTransferView(device: device)
-                                        .modifier(ConnectedTool(session: session))
-                                } else {
-                                    forbiddenToolPlaceholder(title: "文件传输已禁用")
-                                }
-                            case .portMapping:
-                                if session.toolPermissions.allowPortMap {
-                                    PortMappingView(device: device)
-                                        .modifier(ConnectedTool(session: session))
-                                } else {
-                                    forbiddenToolPlaceholder(title: "端口映射已禁用")
-                                }
-                            case .keyboard:
-                                RemoteKeyboard(session: session, deviceKind: device.kind)
-                                    .modifier(ConnectedTool(session: session))
-                            case .hub:
-                                EmptyView()
-                            }
-                        }
-                        .toolbar(.hidden, for: .navigationBar)
+                        toolContent
+                            .toolbar(.hidden, for: .navigationBar)
                     }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(RCColor.bgPage)
-        .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(Color.white.opacity(0.12))
-                .frame(width: 0.5)
-        }
+        .background(RCColor.bgPage.ignoresSafeArea())
         .confirmationDialog("结束本次远程协助？", isPresented: $confirmExit, titleVisibility: .visible) {
             Button("结束会话", role: .destructive, action: onExitSession)
             Button("取消", role: .cancel) {}
@@ -141,61 +117,91 @@ struct SessionInspectorPanel: View {
             if !watchOnly, let sid = session.sessionID, session.isConnected {
                 ToolService.shared.start(sessionID: sid)
             }
-            if !watchOnly {
-                selectedTab = InspectorTab(quickTool: initialTool)
-            }
+            apply(request)
         }
-        .onChange(of: initialTool) { _, newTool in
-            if !watchOnly, let newTool {
-                selectedTab = InspectorTab(quickTool: newTool)
-            }
+        .onChange(of: request) { _, newValue in
+            apply(newValue)
         }
     }
 
-    private var inspectorHeader: some View {
+    private func apply(_ request: SessionControlRequest) {
+        let tab = InspectorTab(route: request.route)
+        if !effectiveWatchOnly {
+            selectedTab = tab
+        }
+        if tab == .hub {
+            hubRequest = request
+        }
+    }
+
+    @ViewBuilder private var toolContent: some View {
+        switch selectedTab {
+        case .terminal:
+            if session.toolPermissions.allowTerminal {
+                TerminalView().modifier(ConnectedTool(session: session))
+            } else {
+                forbiddenToolPlaceholder(title: "远程终端已被对方禁用")
+            }
+        case .files:
+            if session.toolPermissions.allowFileTransfer {
+                FileTransferView(device: device).modifier(ConnectedTool(session: session))
+            } else {
+                forbiddenToolPlaceholder(title: "文件传输已被对方禁用")
+            }
+        case .portMapping:
+            if session.toolPermissions.allowPortMap {
+                PortMappingView(device: device).modifier(ConnectedTool(session: session))
+            } else {
+                forbiddenToolPlaceholder(title: "端口映射已被对方禁用")
+            }
+        case .keyboard:
+            RemoteKeyboard(session: session, deviceKind: device.kind).modifier(ConnectedTool(session: session))
+        case .hub:
+            EmptyView()
+        }
+    }
+
+    private var header: some View {
         HStack(spacing: 10) {
             Button("结束", role: .destructive) {
                 confirmExit = true
             }
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(RCColor.danger)
-            .accessibilityLabel("结束远程协助")
-
-            Spacer()
-
-            Text(effectiveWatchOnly ? "观看设置" : headerTitle)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(RCColor.textPrimary)
-
-            Spacer()
-
-            Button("完成") {
-                onClosePanel()
-            }
             .font(.subheadline.weight(.semibold))
-            .foregroundStyle(RCColor.accent)
-            .accessibilityIdentifier("inspector.close")
+            .foregroundStyle(RCColor.danger)
+            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+            .accessibilityLabel("结束远程协助")
+            .accessibilityIdentifier("inspector.end")
+
+            Spacer(minLength: 4)
+
+            VStack(spacing: 1) {
+                Text(effectiveWatchOnly ? "观看设置" : selectedTab.headerTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(RCColor.textPrimary)
+                Text(device.name)
+                    .font(.caption2)
+                    .foregroundStyle(RCColor.textSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button("完成", action: onClosePanel)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(RCColor.accent)
+                .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                .accessibilityIdentifier("inspector.close")
         }
         .padding(.horizontal, 16)
-        .frame(height: 48)
+        .frame(height: 52)
         .background(RCColor.bgWindow)
         .overlay(alignment: .bottom) {
             RCColor.divider.frame(height: 0.5)
         }
     }
 
-    private var headerTitle: String {
-        switch selectedTab {
-        case .hub: "会话控制"
-        case .terminal: "远程终端"
-        case .files: "文件传输"
-        case .portMapping: "端口映射"
-        case .keyboard: "远程键盘"
-        }
-    }
-
-    private var inspectorTabStrip: some View {
-        HStack(spacing: 4) {
+    private var tabStrip: some View {
+        HStack(spacing: 2) {
             ForEach(InspectorTab.allCases) { tab in
                 let active = selectedTab == tab
                 Button {
@@ -213,20 +219,30 @@ struct SessionInspectorPanel: View {
                     }
                     .foregroundStyle(active ? RCColor.accent : RCColor.textSecondary)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(
-                        active ? RCColor.accent.opacity(0.12) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    )
+                    .padding(.vertical, 6)
+                    .background {
+                        if active {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(RCColor.bgWindow)
+                                .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+                        }
+                    }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(tab.headerTitle)
+                .accessibilityAddTraits(active ? .isSelected : [])
                 .accessibilityIdentifier("inspector.tab.\(tab.rawValue)")
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(3)
+        .background(RCColor.bgHover.opacity(0.7), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .background(RCColor.bgWindow)
+        .overlay(alignment: .bottom) {
+            RCColor.divider.frame(height: 0.5)
+        }
     }
 
     private func forbiddenToolPlaceholder(title: String) -> some View {

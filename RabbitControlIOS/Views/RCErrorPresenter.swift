@@ -74,6 +74,12 @@ final class RCErrorCenter {
         }
     }
 
+    /// 收起由错误动作触发、挂在全局浮层上的改密 / 服务器设置面板（应用锁定时调用）。
+    func dismissPresentedSheets() {
+        showChangePasswordSheet = false
+        showServerSettingsSheet = false
+    }
+
     func dismissModal(id: UUID? = nil) {
         guard id == nil || modal?.id == id else { return }
         if let hid = modal?.handlerID { actionHandlers.removeValue(forKey: hid) }
@@ -287,6 +293,8 @@ struct RCInlineErrorView: View {
 
 struct RCErrorRootOverlay: View {
     var center: RCErrorCenter
+    /// 上报 Banner 卡片在窗口坐标系中的区域（`nil` 表示 Banner 已移除），供浮层窗口按区域拦截触摸。
+    var onBannerFrameChange: ((CGRect?) -> Void)? = nil
 
     var body: some View {
         ZStack {
@@ -296,6 +304,12 @@ struct RCErrorRootOverlay: View {
                     onAction: { center.triggerAction(for: bannerItem, isModal: false) },
                     onDismiss: { center.dismissBanner(id: bannerItem.id) }
                 )
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { frame in
+                    onBannerFrameChange?(frame)
+                }
+                .onDisappear { onBannerFrameChange?(nil) }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .padding(.horizontal, 14)
                 .padding(.top, 8)

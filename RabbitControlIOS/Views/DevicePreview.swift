@@ -6,6 +6,8 @@ struct DevicePreview: View {
     var showsCaption = false
     /// 详情页大图模式：保留完整远端桌面比例不裁切边缘，非 16:10 画幅以同源模糊背景承托。
     var fitsFullDesktop = false
+    /// 没有最近画面时是否绘制设备图标占位；调用方自带居中提示（离线、在控）时关闭，避免与提示重叠。
+    var showsPlaceholder = true
     var overrideImage: UIImage? = nil
 
     private var resolvedImage: UIImage? {
@@ -31,7 +33,7 @@ struct DevicePreview: View {
                             .scaledToFill()
                             .accessibilityLabel("最近会话画面")
                     }
-                } else {
+                } else if showsPlaceholder {
                     VStack(spacing: 8) {
                         RabbitIcon(device.kind.icon, size: 28)
                         if showsCaption {

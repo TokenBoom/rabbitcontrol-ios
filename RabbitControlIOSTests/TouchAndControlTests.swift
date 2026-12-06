@@ -4,6 +4,8 @@ import Testing
 import UIKit
 @testable import RabbitControlIOS
 
+/// 多个用例共用 `SessionService.shared` 的输入旁路钩子，串行执行避免互相覆盖。
+@Suite(.serialized)
 @MainActor
 struct TouchAndControlTests {
     enum RecordedEvent: Equatable {
@@ -221,13 +223,13 @@ struct TouchAndControlTests {
             .init(id: 2, location: CGPoint(x: 160, y: 100), timestamp: 1.00),
             .init(id: 3, location: CGPoint(x: 260, y: 100), timestamp: 1.00),
         ])
-        // 第 1 帧仅手指 1 微移 +9pt，第 2 帧仅手指 3 微移 +9pt（质心每帧仅 +3pt）
-        view.handleTouchesMoved([.init(id: 1, location: CGPoint(x: 69, y: 100), timestamp: 1.02)])
-        view.handleTouchesMoved([.init(id: 3, location: CGPoint(x: 269, y: 100), timestamp: 1.04)])
+        // 三指停留超过按下延迟后：第 1 帧仅手指 1 微移 +9pt，第 2 帧仅手指 3 微移 +9pt（质心每帧仅 +3pt）
+        view.handleTouchesMoved([.init(id: 1, location: CGPoint(x: 69, y: 100), timestamp: 1.12)])
+        view.handleTouchesMoved([.init(id: 3, location: CGPoint(x: 269, y: 100), timestamp: 1.14)])
         view.handleTouchesEnded([
-            .init(id: 1, location: CGPoint(x: 69, y: 100), timestamp: 1.08),
-            .init(id: 2, location: CGPoint(x: 160, y: 100), timestamp: 1.08),
-            .init(id: 3, location: CGPoint(x: 269, y: 100), timestamp: 1.08),
+            .init(id: 1, location: CGPoint(x: 69, y: 100), timestamp: 1.18),
+            .init(id: 2, location: CGPoint(x: 160, y: 100), timestamp: 1.18),
+            .init(id: 3, location: CGPoint(x: 269, y: 100), timestamp: 1.18),
         ])
 
         #expect(xs.count >= 3)
@@ -334,6 +336,62 @@ struct TouchAndControlTests {
                 && ($0["pressed"] as? Bool) == false
         }
         #expect(releasedLeft && releasedShift)
+    }
+
+    @Test("外接键盘按键按下与抬起独立直通，并与屏幕修饰键锁存保持一致")
+    func hardwareKeyPassthroughKeepsLatchConsistent() {
+        let session = SessionService.shared
+        var payloads: [[String: Any]] = []
+        session.close()
+        session.inputTestSink = { payloads.append($0) }
+        defer {
+            session.releasePressedInput()
+            session.inputTestSink = nil
+        }
+        func keyEvents() -> [String] {
+            payloads.compactMap { item -> String? in
+                guard item["kind"] as? String == "key", let code = item["scancode"] as? UInt16 else { return nil }
+                return String(format: "%x%@", code, (item["pressed"] as? Bool) == true ? "+" : "-")
+            }
+        }
+
+        // 1. 按住 Shift 再按 A：按下 / 抬起逐一对应，按住期间的连发只重复按下
+        session.sendHardwareKey(scancode: RemoteScancode.shift, pressed: true)
+        session.sendHardwareKey(scancode: 0x1e, pressed: true)
+        session.sendHardwareKey(scancode: 0x1e, pressed: true)
+        session.sendHardwareKey(scancode: 0x1e, pressed: false)
+        session.sendHardwareKey(scancode: RemoteScancode.shift, pressed: false)
+        #expect(keyEvents() == ["2a+", "1e+", "1e+", "1e-", "2a-"])
+        // 未按下的键抬起不产生多余事件
+        session.sendHardwareKey(scancode: 0x1e, pressed: false)
+        #expect(keyEvents().count == 5)
+
+        // 2. 屏幕 ⌘ 单次锁存 + 物理 C：按下 C 后随即弹起 ⌘，C 保持到物理抬起
+        payloads.removeAll()
+        session.toggleModifier(RemoteScancode.meta, now: 10.0)
+        session.sendHardwareKey(scancode: 0x2e, pressed: true)
+        #expect(session.modifierLatch.mode(for: RemoteScancode.meta) == nil)
+        session.sendHardwareKey(scancode: 0x2e, pressed: false)
+        #expect(keyEvents() == ["e05b+", "2e+", "e05b-", "2e-"])
+
+        // 3. 物理按住 ⌘ 的同时屏幕 ⌘ 单次锁存：消费锁存后远端 ⌘ 仍保持按下，直到物理抬起
+        payloads.removeAll()
+        session.sendHardwareKey(scancode: RemoteScancode.meta, pressed: true)
+        session.toggleModifier(RemoteScancode.meta, now: 15.0)
+        session.sendHardwareKey(scancode: 0x2f, pressed: true)
+        session.sendHardwareKey(scancode: 0x2f, pressed: false)
+        #expect(!keyEvents().contains("e05b-"))
+        session.sendHardwareKey(scancode: RemoteScancode.meta, pressed: false)
+        #expect(keyEvents().last == "e05b-")
+
+        // 4. 屏幕 Shift 双击常驻锁定时，物理 Shift 抬起不解除远端按下，与屏幕显示一致
+        payloads.removeAll()
+        session.toggleModifier(RemoteScancode.shift, now: 20.0)
+        session.toggleModifier(RemoteScancode.shift, now: 20.1)
+        #expect(session.modifierLatch.mode(for: RemoteScancode.shift) == .locked)
+        session.sendHardwareKey(scancode: RemoteScancode.shift, pressed: true)
+        session.sendHardwareKey(scancode: RemoteScancode.shift, pressed: false)
+        #expect(!keyEvents().contains("2a-"))
     }
 
     @Test("iOS 智能标点归一化与双平台快捷键判别")

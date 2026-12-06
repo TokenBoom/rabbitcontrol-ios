@@ -190,8 +190,9 @@ struct AppLockOverlayView: View {
                         .padding(.horizontal, 12)
                         .frame(minHeight: 46)
                         .background(RCColor.bgPage, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .onChange(of: password) {
-                            if uiError != nil { uiError = nil }
+                        .onChange(of: password) { _, newValue in
+                            // 解锁失败会清空输入框，不能因此把刚显示的错误一并清掉；用户重新输入时再隐藏。
+                            if !newValue.isEmpty, uiError != nil { uiError = nil }
                         }
                         .accessibilityIdentifier("applock.password")
 
@@ -257,11 +258,12 @@ struct AppLockOverlayView: View {
         }
         .confirmationDialog("退出账号并清除登录会话？", isPresented: $showLogoutConfirm, titleVisibility: .visible) {
             Button("退出账号", role: .destructive) {
+                lockStore.resetAfterForgottenPassword()
                 AuthService.shared.logout()
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("退出后需要重新输入账号密码登录。")
+            Text("退出后需要重新输入账号密码登录，本地应用锁将一并重置，可在登录后重新设置。")
         }
     }
 
@@ -281,82 +283,142 @@ struct AppLockOverlayView: View {
     }
 }
 
-/// 本地应用锁配置页（挂在「我的」与「设置」中）。
+/// 本地应用锁配置页（挂在「我的」中）。
 struct AppLockSettingsView: View {
     @State private var lockStore = AppLockStore.shared
-    @State private var showSetupSheet = false
-    @State private var showChangeSheet = false
-    @State private var showDisableSheet = false
+    @State private var passwordSheet: AppLockPasswordSheet.Mode?
 
     var body: some View {
         Form {
             Section {
-                HStack {
-                    Label("本地应用锁", rabbitIcon: .lock)
-                    Spacer()
-                    Text(lockStore.isEnabled ? "已启用" : "未启用")
-                        .foregroundStyle(lockStore.isEnabled ? RCColor.online : .secondary)
+                RCPageHeader(
+                    icon: .lock,
+                    tint: lockStore.isEnabled ? RCTint.green : RCTint.red,
+                    message: "启用后，客户端锁定时将阻断一切出站远控连接、远程工具调用与敏感配置查看。"
+                ) {
+                    RCStatusChip(
+                        text: lockStore.isEnabled ? "已启用" : "未启用",
+                        tone: lockStore.isEnabled ? .positive : .neutral
+                    )
+                }
+            }
+
+            if lockStore.isEnabled {
+                if let bioLabel = lockStore.biometricTypeLabel {
+                    Section {
+                        Toggle(isOn: $lockStore.biometricsEnabled) {
+                            RCSettingsLabel(title: "允许使用\(bioLabel)解锁", subtitle: "解锁时优先使用\(bioLabel)验证，失败后可输入锁定密码")
+                        }
+                    } header: {
+                        Text("解锁方式")
+                    }
                 }
 
-                if lockStore.isEnabled {
-                    if let bioLabel = lockStore.biometricTypeLabel {
-                        Toggle("允许使用\(bioLabel)解锁", isOn: $lockStore.biometricsEnabled)
-                    }
+                Section {
                     Picker("自动锁定时间", selection: $lockStore.autoLockDelay) {
                         ForEach(AppLockStore.AutoLockDelay.allCases) { item in
                             Text(item.label).tag(item)
                         }
                     }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                } header: {
+                    Text("自动锁定")
+                } footer: {
+                    Text("应用切到后台达到所选时长后自动锁定，再次打开时需要重新验证。")
+                }
+
+                Section {
                     Button {
                         lockStore.lockNow()
                     } label: {
-                        Label("立即锁定客户端", rabbitIcon: .lock)
+                        RCSettingsLabel(icon: .lock, tint: RCTint.blue, title: "立即锁定客户端")
                     }
                     .accessibilityIdentifier("applock.lockNow")
-                } else {
                     Button {
-                        showSetupSheet = true
+                        passwordSheet = .change
                     } label: {
-                        Text("启用本地应用锁")
-                            .fontWeight(.semibold)
-                            .foregroundStyle(RCColor.accent)
+                        RCSettingsLabel(icon: .pencil, tint: RCTint.indigo, title: "修改应用锁密码")
                     }
-                    .accessibilityIdentifier("applock.enable")
+                    .accessibilityIdentifier("applock.change")
+                    Button {
+                        passwordSheet = .disable
+                    } label: {
+                        RCSettingsLabel(icon: .close, tint: RCTint.red, title: "关闭本地应用锁", titleTint: RCColor.danger)
+                    }
+                    .accessibilityIdentifier("applock.disable")
+                } header: {
+                    Text("管理")
                 }
-            } footer: {
-                Text("启用后，客户端锁定时将阻断一切出站远控连接、远程工具调用与敏感配置查看。")
-            }
+            } else {
+                Section {
+                    featureRow(
+                        icon: .security,
+                        tint: RCTint.green,
+                        title: lockStore.biometricTypeLabel.map { "锁定密码 + \($0)" } ?? "独立锁定密码",
+                        detail: "设置 \(AppLockStore.passwordLengthRange.lowerBound)–\(AppLockStore.passwordLengthRange.upperBound) 位锁定密码，仅以摘要形式保存在系统钥匙串"
+                    )
+                    featureRow(
+                        icon: .history,
+                        tint: RCTint.blue,
+                        title: "离开后自动锁定",
+                        detail: "切到后台超过设定时长后自动上锁，默认 1 分钟"
+                    )
+                    featureRow(
+                        icon: .warning,
+                        tint: RCTint.orange,
+                        title: "错误冷却防爆破",
+                        detail: "连续输错 \(AppLockStore.maxAttemptsBeforeCooldown) 次后进入逐级加长的保护冷却"
+                    )
+                } header: {
+                    Text("启用后")
+                }
 
-            if lockStore.isEnabled {
-                Section("密码管理") {
-                    Button("修改应用锁密码") { showChangeSheet = true }
-                    Button("关闭本地应用锁", role: .destructive) { showDisableSheet = true }
+                Section {
+                    Button {
+                        passwordSheet = .enable
+                    } label: {
+                        HStack(spacing: 8) {
+                            RabbitIcon(.lock, size: 16)
+                            Text("启用本地应用锁")
+                        }
+                    }
+                    .buttonStyle(LoginPrimaryButtonStyle(enabled: true))
+                    .accessibilityIdentifier("applock.enable")
+                    .rcClearRow()
                 }
             }
         }
+        .rcGroupedPage()
         .navigationTitle("本地应用锁")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showSetupSheet) {
-            AppLockPasswordSheet(mode: .enable)
+        .sheet(item: $passwordSheet) { mode in
+            AppLockPasswordSheet(mode: mode)
         }
-        .sheet(isPresented: $showChangeSheet) {
-            AppLockPasswordSheet(mode: .change)
-        }
-        .sheet(isPresented: $showDisableSheet) {
-            AppLockPasswordSheet(mode: .disable)
-        }
+    }
+
+    private func featureRow(icon: RabbitIcon.Name, tint: Color, title: String, detail: String) -> some View {
+        RCSettingsLabel(icon: icon, tint: tint, title: title, subtitle: detail)
+            .padding(.vertical, 2)
+            .accessibilityElement(children: .combine)
     }
 }
 
 private struct AppLockPasswordSheet: View {
-    enum Mode { case enable, change, disable }
+    enum Mode: Identifiable {
+        case enable, change, disable
+        var id: Self { self }
+    }
     var mode: Mode
 
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var focus: Field?
+    private enum Field { case current, new, confirm }
     @State private var current = ""
     @State private var newPassword = ""
     @State private var confirm = ""
     @State private var uiError: RCUiError?
+    @State private var shakeTrigger = 0
 
     private var titleText: String {
         switch mode {
@@ -366,12 +428,25 @@ private struct AppLockPasswordSheet: View {
         }
     }
 
+    private var messageText: String {
+        let range = AppLockStore.passwordLengthRange
+        switch mode {
+        case .enable: return "设置 \(range.lowerBound)–\(range.upperBound) 位锁定密码。忘记密码时只能退出账号并重置应用锁。"
+        case .change: return "先验证当前锁定密码，再设置新的 \(range.lowerBound)–\(range.upperBound) 位锁定密码。"
+        case .disable: return "验证当前锁定密码后关闭应用锁，客户端将不再自动锁定。"
+        }
+    }
+
+    private var trimmedLength: Int { newPassword.trimmingCharacters(in: .whitespacesAndNewlines).count }
+    private var lengthOK: Bool { AppLockStore.passwordLengthRange.contains(trimmedLength) }
+    private var mismatch: Bool { !confirm.isEmpty && newPassword != confirm }
+
     private var canSave: Bool {
         switch mode {
         case .enable:
-            return (4...32).contains(newPassword.count) && newPassword == confirm
+            return lengthOK && newPassword == confirm
         case .change:
-            return !current.isEmpty && (4...32).contains(newPassword.count) && newPassword == confirm
+            return !current.isEmpty && lengthOK && newPassword == confirm
         case .disable:
             return !current.isEmpty
         }
@@ -379,23 +454,83 @@ private struct AppLockPasswordSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                if mode != .enable {
-                    SecureField("当前应用锁密码", text: $current)
-                }
-                if mode != .disable {
-                    SecureField("新锁定密码（4–32 位）", text: $newPassword)
-                    SecureField("确认新锁定密码", text: $confirm)
-                    if !confirm.isEmpty && newPassword != confirm {
-                        Text("两次输入的密码不一致").foregroundStyle(RCColor.danger)
+            ScrollView {
+                VStack(spacing: 22) {
+                    VStack(spacing: 10) {
+                        RCIconTile(icon: .lock, tint: mode == .disable ? RCTint.red : RCTint.green, size: 56, filled: true)
+                            .shadow(color: (mode == .disable ? RCTint.red : RCTint.green).opacity(0.3), radius: 12, y: 6)
+                        Text(messageText)
+                            .font(.footnote)
+                            .foregroundStyle(RCColor.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        if mode != .enable {
+                            RCSecureInput(
+                                label: "当前应用锁密码",
+                                text: $current,
+                                focus: $focus,
+                                field: .current,
+                                submitLabel: mode == .disable ? .done : .next,
+                                identifier: "applock.sheet.current"
+                            ) {
+                                if mode == .disable { submit() } else { focus = .new }
+                            }
+                        }
+                        if mode != .disable {
+                            VStack(alignment: .leading, spacing: 8) {
+                                RCSecureInput(
+                                    label: "新锁定密码（\(AppLockStore.passwordLengthRange.lowerBound)–\(AppLockStore.passwordLengthRange.upperBound) 位）",
+                                    text: $newPassword,
+                                    focus: $focus,
+                                    field: .new,
+                                    contentType: .newPassword,
+                                    tone: lengthOK ? .valid : .normal,
+                                    identifier: "applock.sheet.new"
+                                ) { focus = .confirm }
+                                if !newPassword.isEmpty && !lengthOK {
+                                    RCFormHint(
+                                        text: "锁定密码需为 \(AppLockStore.passwordLengthRange.lowerBound)–\(AppLockStore.passwordLengthRange.upperBound) 位，当前 \(trimmedLength) 位",
+                                        tone: .warning
+                                    )
+                                }
+                            }
+                            VStack(alignment: .leading, spacing: 8) {
+                                RCSecureInput(
+                                    label: "确认新锁定密码",
+                                    text: $confirm,
+                                    focus: $focus,
+                                    field: .confirm,
+                                    contentType: .newPassword,
+                                    submitLabel: .done,
+                                    tone: mismatch ? .error : .normal,
+                                    identifier: "applock.sheet.confirm",
+                                    onSubmit: submit
+                                )
+                                if mismatch {
+                                    RCFormHint(text: "两次输入的密码不一致", tone: .negative)
+                                }
+                            }
+                        }
+                    }
+
+                    if let uiError {
+                        RCInlineErrorView(error: uiError, onDismiss: { self.uiError = nil })
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                 }
-                if let uiError {
-                    RCInlineErrorView(error: uiError, onDismiss: { self.uiError = nil })
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                }
+                .loginShake(trigger: shakeTrigger)
+                .frame(maxWidth: 460)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 24)
+                .frame(maxWidth: .infinity)
+                .animation(.snappy(duration: 0.22), value: uiError)
+                .animation(.snappy(duration: 0.22), value: mismatch)
             }
+            .background(RCColor.bgWindow.ignoresSafeArea())
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle(titleText)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -411,6 +546,7 @@ private struct AppLockPasswordSheet: View {
     }
 
     private func submit() {
+        guard canSave else { return }
         do {
             switch mode {
             case .enable:
@@ -423,9 +559,12 @@ private struct AppLockPasswordSheet: View {
                 try AppLockStore.shared.disable(current: current)
                 ToastCenter.shared.show("已关闭本地应用锁")
             }
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
             dismiss()
         } catch {
             uiError = RCUiErrorCodec.fromError(error)
+            shakeTrigger += 1
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
         }
     }
 }

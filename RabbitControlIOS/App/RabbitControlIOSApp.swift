@@ -19,8 +19,10 @@ struct RabbitControlIOSApp: App {
     init() {
         CoreClient.installProcessSignalGuards()
         DebugLogStore.shared.bootstrapProcessEnvironment()
+        TerminalUnlockKeychainStore.purgeLegacyEntriesIfNeeded()
         _ = rc_apple_media_init()
         SessionService.shared.observeAudioSession()
+        SessionService.shared.observeAppLifecycle()
         ProxyConfigStore.shared.applyPersistedOnStartup()
         let target = AuthService.shared.serverTarget
         if !AuthService.shared.requiresPasswordChange {

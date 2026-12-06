@@ -22,6 +22,11 @@ struct AppBundleTests {
         #expect(!build.isEmpty && build.allSatisfy(\.isNumber))
     }
 
+    @Test("已声明解除 iPhone 60Hz 帧率上限，ProMotion 机型可呈现 90 / 120fps 视频流")
+    func proMotionFrameRateUnlocked() {
+        #expect(Bundle.main.object(forInfoDictionaryKey: "CADisableMinimumFrameDurationOnPhone") as? Bool == true)
+    }
+
     @Test("已声明本地网络与面容 ID 权限的用途说明")
     func localNetworkAndFaceIDUsageDescription() {
         #expect(Bundle.main.object(forInfoDictionaryKey: "NSBonjourServices") as? [String] == ["_rabbitcontrol._udp"])

@@ -10,6 +10,7 @@ struct RootView: View {
     @State private var lockStore = AppLockStore.shared
     @State private var selection: Tab = .devices
     @State private var latchedWorkspaceSplit: Bool?
+    @State private var keyboardVisible = false
     private var auth: AuthService { .shared }
 
     private var computedWorkspaceSplit: Bool {
@@ -39,14 +40,14 @@ struct RootView: View {
         .preferredColorScheme(inputPrefs.themeMode.colorScheme)
         .allowsHitTesting(!lockStore.isLocked)
         .accessibilityHidden(lockStore.isLocked)
+        // 锁屏、错误弹窗与 Toast 由独立浮层窗口承载（见 GlobalOverlayWindow），
+        // 这里仅在锁定时用不透明底色遮住主窗口内容，避免浮层窗口出现前闪现画面。
         .overlay {
             if lockStore.isLocked {
-                AppLockOverlayView()
-                    .transition(.opacity)
+                RCColor.bgPage.ignoresSafeArea()
             }
         }
-        .overlay { RCErrorRootOverlay(center: .shared) }
-        .overlay { ToastOverlay(center: .shared).allowsHitTesting(false).animation(.easeInOut(duration: 0.2), value: ToastCenter.shared.message) }
+        .background(GlobalOverlayInstaller())
         .onAppear {
             if SessionOrientationLock.isPad {
                 SessionOrientationLock.restore()
@@ -80,12 +81,12 @@ struct RootView: View {
                     switch selection {
                     case .devices: DeviceListView()
                     case .assist: AssistView(embeddedInTab: true)
-                    case .profile: ProfileView()
+                    case .profile: ProfileView(onShowDevices: { selection = .devices })
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
-                if auth.isLoggedIn, !AssistFlow.shared.sessionActive {
+                if auth.isLoggedIn, !AssistFlow.shared.sessionActive, !keyboardVisible {
                     VStack(spacing: 0) {
                         RCColor.divider.frame(height: 0.5)
                         HStack(spacing: 0) {
@@ -105,6 +106,13 @@ struct RootView: View {
                 }
             }
             .background(RCColor.bgPage.ignoresSafeArea())
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
+            let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect ?? .zero
+            if frame.height > 120 { keyboardVisible = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardVisible = false
         }
     }
 

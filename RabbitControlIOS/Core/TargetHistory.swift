@@ -7,12 +7,17 @@ import SwiftUI
     private(set) var recent: [String] = []
     private(set) var favorites: [String] = []
     private(set) var lastConnected: [String: TimeInterval] = [:]
+    private let defaults: UserDefaults
 
-    private init() {
-        let d = UserDefaults.standard
-        recent = d.stringArray(forKey: "assist.recent") ?? []
-        favorites = d.stringArray(forKey: "assist.favorites") ?? []
-        lastConnected = (d.dictionary(forKey: "assist.lastConnected") as? [String: TimeInterval]) ?? [:]
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        recent = defaults.stringArray(forKey: "assist.recent") ?? []
+        favorites = defaults.stringArray(forKey: "assist.favorites") ?? []
+        lastConnected = (defaults.dictionary(forKey: "assist.lastConnected") as? [String: TimeInterval]) ?? [:]
+    }
+
+    var ordered: [String] {
+        favorites + recent.filter { !favorites.contains($0) }
     }
 
     /// 连接成功后记录:写入最近连接(去重置顶,最多 12 条)与最后连接时间。
@@ -42,6 +47,20 @@ import SwiftUI
         persist()
     }
 
+    func remove(_ target: String) {
+        let key = normalize(target)
+        favorites.removeAll { $0 == key }
+        recent.removeAll { $0 == key }
+        lastConnected[key] = nil
+        persist()
+    }
+
+    func clearRecent() {
+        recent.removeAll()
+        lastConnected = lastConnected.filter { favorites.contains($0.key) }
+        persist()
+    }
+
     /// 去掉空格统一格式,九位码与直连地址都按原样小写存储。
     func normalize(_ target: String) -> String {
         target.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -58,9 +77,8 @@ import SwiftUI
     }
 
     private func persist() {
-        let d = UserDefaults.standard
-        d.set(recent, forKey: "assist.recent")
-        d.set(favorites, forKey: "assist.favorites")
-        d.set(lastConnected, forKey: "assist.lastConnected")
+        defaults.set(recent, forKey: "assist.recent")
+        defaults.set(favorites, forKey: "assist.favorites")
+        defaults.set(lastConnected, forKey: "assist.lastConnected")
     }
 }
