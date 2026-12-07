@@ -93,18 +93,23 @@ struct IMECapableKeyCaptureField: UIViewRepresentable {
                 isFocused = focused
             }
         }
+        uiView.allowsFocus = isFocused
         if isFocused && !uiView.isFirstResponder {
             DispatchQueue.main.async {
-                if self.isFocused && uiView.window != nil && !uiView.isFirstResponder {
+                if uiView.allowsFocus && uiView.window != nil && !uiView.isHidden && !uiView.isFirstResponder {
                     _ = uiView.becomeFirstResponder()
                 }
             }
         } else if !isFocused && uiView.isFirstResponder {
-            DispatchQueue.main.async {
-                if !self.isFocused && uiView.isFirstResponder {
-                    _ = uiView.resignFirstResponder()
-                }
-            }
+            _ = uiView.resignFirstResponder()
+        }
+    }
+
+    static func dismantleUIView(_ uiView: KeyCaptureUITextField, coordinator: ()) {
+        uiView.allowsFocus = false
+        uiView.onFocusChanged = nil
+        if uiView.isFirstResponder {
+            _ = uiView.resignFirstResponder()
         }
     }
 
@@ -115,6 +120,7 @@ struct IMECapableKeyCaptureField: UIViewRepresentable {
         var onDesktopHardwareKey: ((UInt16, [UInt16]) -> Void)?
         var onTerminalControlSequence: ((String) -> Void)?
         var onFocusChanged: ((Bool) -> Void)?
+        var allowsFocus = false
         private let keyRepeater = HardwareKeyRepeater()
 
         override init(frame: CGRect) {
@@ -146,6 +152,17 @@ struct IMECapableKeyCaptureField: UIViewRepresentable {
             let ok = super.resignFirstResponder()
             if ok { onFocusChanged?(false) }
             return ok
+        }
+
+        override func willMove(toWindow newWindow: UIWindow?) {
+            if newWindow == nil {
+                allowsFocus = false
+                keyRepeater.cancel()
+                if isFirstResponder {
+                    _ = resignFirstResponder()
+                }
+            }
+            super.willMove(toWindow: newWindow)
         }
 
         override func deleteBackward() {

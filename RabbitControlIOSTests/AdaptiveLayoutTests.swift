@@ -239,4 +239,87 @@ struct AdaptiveLayoutTests {
             }
         }
     }
+
+    @Test("全局浮层窗口状态仅在存在可见内容时取消隐藏，避免常驻覆盖系统键盘窗口")
+    func globalOverlayStateVisibilityAndKeyWindowRules() {
+        let idle = GlobalOverlayCenter.State()
+        #expect(idle.hasVisibleContent == false)
+        #expect(idle.blocksAll == false)
+        #expect(idle.wantsKeyWindow == false)
+
+        let toastOnly = GlobalOverlayCenter.State(toast: true)
+        #expect(toastOnly.hasVisibleContent == true)
+        #expect(toastOnly.blocksAll == false)
+        #expect(toastOnly.wantsKeyWindow == false)
+
+        let bannerOnly = GlobalOverlayCenter.State(banner: true)
+        #expect(bannerOnly.hasVisibleContent == true)
+        #expect(bannerOnly.blocksAll == false)
+        #expect(bannerOnly.wantsKeyWindow == false)
+
+        let modalOnly = GlobalOverlayCenter.State(modal: true)
+        #expect(modalOnly.hasVisibleContent == true)
+        #expect(modalOnly.blocksAll == true)
+        #expect(modalOnly.wantsKeyWindow == false)
+
+        let sheetOnly = GlobalOverlayCenter.State(sheet: true)
+        #expect(sheetOnly.hasVisibleContent == true)
+        #expect(sheetOnly.blocksAll == false)
+        #expect(sheetOnly.wantsKeyWindow == true)
+
+        let locked = GlobalOverlayCenter.State(locked: true)
+        #expect(locked.hasVisibleContent == true)
+        #expect(locked.blocksAll == true)
+        #expect(locked.wantsKeyWindow == true)
+    }
+
+    @MainActor
+    @Test("方向锁定仅刷新可见应用窗口，跳过隐藏窗口与非普通层级的系统窗口")
+    func orientationUpdateSkipsHiddenAndNonNormalSystemWindows() {
+        let normalVisible = UIWindow(frame: .zero)
+        normalVisible.windowLevel = .normal
+        normalVisible.isHidden = false
+        #expect(SessionOrientationLock.shouldUpdateSupportedOrientations(for: normalVisible) == true)
+
+        let normalHidden = UIWindow(frame: .zero)
+        normalHidden.windowLevel = .normal
+        normalHidden.isHidden = true
+        #expect(SessionOrientationLock.shouldUpdateSupportedOrientations(for: normalHidden) == false)
+
+        let overlayVisible = GlobalOverlayWindow(frame: .zero)
+        overlayVisible.windowLevel = .alert + 1
+        overlayVisible.isHidden = false
+        #expect(SessionOrientationLock.shouldUpdateSupportedOrientations(for: overlayVisible) == true)
+
+        let overlayHidden = GlobalOverlayWindow(frame: .zero)
+        overlayHidden.windowLevel = .alert + 1
+        overlayHidden.isHidden = true
+        #expect(SessionOrientationLock.shouldUpdateSupportedOrientations(for: overlayHidden) == false)
+
+        let keyboardLevelWindow = UIWindow(frame: .zero)
+        keyboardLevelWindow.windowLevel = .normal + 10
+        keyboardLevelWindow.isHidden = false
+        #expect(SessionOrientationLock.shouldUpdateSupportedOrientations(for: keyboardLevelWindow) == false)
+
+        let alertLevelWindow = UIWindow(frame: .zero)
+        alertLevelWindow.windowLevel = .alert
+        alertLevelWindow.isHidden = false
+        #expect(SessionOrientationLock.shouldUpdateSupportedOrientations(for: alertLevelWindow) == false)
+    }
+
+    @MainActor
+    @Test("键盘捕获输入框销毁或移出窗口时立即撤回焦点许可并清理回调")
+    func keyCaptureFieldClearsFocusAllowanceOnTeardown() {
+        let field = IMECapableKeyCaptureField.KeyCaptureUITextField(frame: .zero)
+        field.allowsFocus = true
+        field.onFocusChanged = { _ in }
+        field.willMove(toWindow: nil)
+        #expect(field.allowsFocus == false)
+
+        field.allowsFocus = true
+        field.onFocusChanged = { _ in }
+        IMECapableKeyCaptureField.dismantleUIView(field, coordinator: ())
+        #expect(field.allowsFocus == false)
+        #expect(field.onFocusChanged == nil)
+    }
 }

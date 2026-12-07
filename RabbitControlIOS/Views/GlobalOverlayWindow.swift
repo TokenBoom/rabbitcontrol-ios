@@ -10,13 +10,16 @@ import UIKit
 final class GlobalOverlayCenter {
     static let shared = GlobalOverlayCenter()
 
-    private struct State: Equatable {
+    struct State: Equatable {
         var locked = false
         var modal = false
         var sheet = false
+        var banner = false
+        var toast = false
 
         var blocksAll: Bool { locked || modal }
         var wantsKeyWindow: Bool { locked || sheet }
+        var hasVisibleContent: Bool { locked || modal || sheet || banner || toast }
     }
 
     private var window: GlobalOverlayWindow?
@@ -24,6 +27,7 @@ final class GlobalOverlayCenter {
     private var observing = false
     private weak var previousKeyWindow: UIWindow?
     private var keyWindowObservers: [NSObjectProtocol] = []
+    private var hideTask: Task<Void, Never>?
 
     private init() {}
 
@@ -37,6 +41,8 @@ final class GlobalOverlayCenter {
 
     func install(on scene: UIWindowScene) {
         if let window, window.windowScene === scene { return }
+        hideTask?.cancel()
+        hideTask = nil
         window?.isHidden = true
         let overlay = GlobalOverlayWindow(windowScene: scene)
         overlay.windowLevel = .alert + 1
@@ -45,7 +51,7 @@ final class GlobalOverlayCenter {
         host.view.backgroundColor = .clear
         overlay.rootViewController = host
         overlay.bannerFrame = bannerFrame
-        overlay.isHidden = false
+        overlay.isHidden = true
         window = overlay
         state = State()
         installKeyWindowObservers()
@@ -102,7 +108,9 @@ final class GlobalOverlayCenter {
         return State(
             locked: AppLockStore.shared.isLocked,
             modal: errors.modal != nil,
-            sheet: errors.showChangePasswordSheet || errors.showServerSettingsSheet
+            sheet: errors.showChangePasswordSheet || errors.showServerSettingsSheet,
+            banner: errors.banner != nil,
+            toast: ToastCenter.shared.message != nil
         )
     }
 
@@ -115,6 +123,26 @@ final class GlobalOverlayCenter {
         state = next
         window.blocksAll = next.blocksAll
         window.allowsKeyWindow = next.wantsKeyWindow
+        if next.hasVisibleContent {
+            hideTask?.cancel()
+            hideTask = nil
+            if window.isHidden {
+                window.isHidden = false
+            }
+        } else if !window.isHidden {
+            hideTask?.cancel()
+            hideTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(280))
+                guard !Task.isCancelled, let self, let window = self.window else { return }
+                guard !self.state.hasVisibleContent else { return }
+                if window.rootViewController?.presentedViewController != nil {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard !Task.isCancelled, !self.state.hasVisibleContent,
+                          window.rootViewController?.presentedViewController == nil else { return }
+                }
+                window.isHidden = true
+            }
+        }
         if next.locked && !previous.locked {
             // 锁定前收起主窗口键盘，避免系统键盘浮在锁屏之上继续向会话输入。
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)

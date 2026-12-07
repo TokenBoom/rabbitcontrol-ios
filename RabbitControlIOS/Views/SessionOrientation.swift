@@ -50,12 +50,21 @@ enum SessionOrientationLock {
         applyMaskToActiveScene(mask)
     }
 
+    /// 仅刷新应用自有窗口（主窗口与未隐藏的全局浮层窗口），避免触碰 UIKit 内部键盘窗口（`UITextEffectsWindow` / `UIRemoteKeyboardWindow`）。
+    static func shouldUpdateSupportedOrientations(for window: UIWindow) -> Bool {
+        guard !window.isHidden else { return false }
+        if window is GlobalOverlayWindow { return true }
+        guard window.windowLevel == .normal else { return false }
+        let className = NSStringFromClass(type(of: window))
+        return !className.contains("Keyboard") && !className.contains("TextEffects")
+    }
+
     private static func applyMaskToActiveScene(_ mask: UIInterfaceOrientationMask) {
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive })
             ?? UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
-        for window in scene.windows {
+        for window in scene.windows where shouldUpdateSupportedOrientations(for: window) {
             var vc = window.rootViewController
             while let current = vc {
                 current.setNeedsUpdateOfSupportedInterfaceOrientations()
