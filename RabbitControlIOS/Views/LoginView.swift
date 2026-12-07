@@ -45,6 +45,7 @@ struct LoginView: View {
     @State private var reachability: LoginServerReachability = .unknown
     @State private var reachabilityRequest = 0
     @State private var revealRequest = 0
+    @State private var lastServerHostPortKey: String
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -59,6 +60,7 @@ struct LoginView: View {
         let needsSetup = LoginValidation.needsServerSetup(current: auth.serverTarget, savedServers: auth.savedServers)
         _stage = State(initialValue: needsSetup ? .server(canGoBack: false) : .account)
         _email = State(initialValue: auth.rememberedEmail ?? "")
+        _lastServerHostPortKey = State(initialValue: auth.serverTarget.hostPortKey)
     }
 
     // MARK: - 派生状态
@@ -104,22 +106,24 @@ struct LoginView: View {
     }
 
     private var currentServerTitle: String {
-        if let name = auth.savedServers.first(where: { $0.target == auth.serverTarget })?.name?
+        if let name = auth.savedServers.first(where: { auth.isCurrentServer($0) })?.name?
             .trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             return name
         }
-        return auth.serverTarget == .local ? "本机调试服务" : auth.serverTarget.host
+        return auth.serverTarget.matchesHostPort(.local) ? "本机调试服务" : auth.serverTarget.host
     }
 
     private var currentServerAddress: String {
         auth.serverTarget.displayAddress
     }
 
-    /// 服务器菜单列表，保证当前服务器一定在列。
+    /// 服务器菜单列表，保证当前服务器一定在列且不重复。
     private var menuServers: [AuthService.SavedServer] {
-        var list = auth.savedServers
-        if !list.contains(where: { $0.target == auth.serverTarget }) {
-            let name = auth.serverTarget == .local ? "本机调试服务" : nil
+        var list = AuthService.deduplicatedServers(auth.savedServers)
+        if let idx = list.firstIndex(where: { auth.isCurrentServer($0) }) {
+            list[idx].target = auth.serverTarget
+        } else {
+            let name = auth.serverTarget.matchesHostPort(.local) ? "本机调试服务" : nil
             list.insert(AuthService.SavedServer(name: name, target: auth.serverTarget, email: nil), at: 0)
         }
         return list
@@ -661,7 +665,7 @@ struct LoginView: View {
     }
 
     private func selectServer(_ server: AuthService.SavedServer) {
-        guard server.target != auth.serverTarget else { return }
+        guard !auth.isCurrentServer(server) else { return }
         focus = nil
         auth.switchToServer(server)
         ToastCenter.shared.show("已切换至 \(server.displayName)")
@@ -698,10 +702,18 @@ struct LoginView: View {
     private func handleServerChange() {
         // 登录过程中探测可能把目标升级为 HTTPS，此时不打断表单
         guard !isWorking else { return }
+        let currentKey = auth.serverTarget.hostPortKey
+        if currentKey != lastServerHostPortKey {
+            lastServerHostPortKey = currentKey
+            email = rememberedEmail ?? ""
+            password = ""
+            emailTouched = false
+        } else if let rememberedEmail {
+            email = rememberedEmail
+        }
         loginUiError = nil
         credentialsRejected = false
         prefersManualEmail = false
-        if let rememberedEmail { email = rememberedEmail }
         if !registrationAllowed, mode == .register { mode = .login }
         refreshReachability()
     }

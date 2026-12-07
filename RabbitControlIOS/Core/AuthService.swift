@@ -22,11 +22,33 @@ final class AuthService {
         var effectiveAPIPort: UInt16 { apiPort ?? 21118 }
         var effectiveSignalPort: UInt16 { signalPort ?? 21116 }
         var effectiveRelayPort: UInt16 { relayPort ?? 21117 }
-        var serverKey: String { "\(host):\(effectiveAPIPort):\(useHTTPS)" }
+        var normalizedHost: String { NetworkAddress.normalizedHost(host).lowercased() }
+        var hostPortKey: String { "\(normalizedHost):\(effectiveAPIPort)" }
+        var serverKey: String { "\(normalizedHost):\(effectiveAPIPort):\(useHTTPS)" }
         var displayAddress: String { NetworkAddress.hostPort(host, port: effectiveAPIPort) }
+
+        func matchesHostPort(_ other: ServerTarget) -> Bool {
+            hostPortKey == other.hostPortKey
+        }
+
+        func matchesEndpoint(_ other: ServerTarget) -> Bool {
+            normalizedHost == other.normalizedHost
+                && effectiveAPIPort == other.effectiveAPIPort
+                && useHTTPS == other.useHTTPS
+        }
+
+        func normalized() -> ServerTarget {
+            var copy = self
+            copy.host = NetworkAddress.normalizedHost(host)
+            return copy
+        }
+
         var payload: [String: Any] {
-            var data: [String: Any] = ["server_host": host, "api_port": effectiveAPIPort, "use_https": useHTTPS]
-            data["ca_cert_pem"] = caCertPem
+            let cleanHost = NetworkAddress.normalizedHost(host)
+            var data: [String: Any] = ["server_host": cleanHost, "api_port": effectiveAPIPort, "use_https": useHTTPS]
+            if let caCertPem, !caCertPem.isEmpty {
+                data["ca_cert_pem"] = caCertPem
+            }
             return data
         }
         var runtimePayload: [String: Any] {
@@ -72,7 +94,9 @@ final class AuthService {
         var mustChangePassword: Bool?
         var apiPort: UInt16?
         func matches(_ target: ServerTarget) -> Bool {
-            serverHost == target.host && useHTTPS == target.useHTTPS && (apiPort ?? 21118) == target.effectiveAPIPort
+            NetworkAddress.normalizedHost(serverHost).lowercased() == target.normalizedHost
+                && useHTTPS == target.useHTTPS
+                && (apiPort ?? 21118) == target.effectiveAPIPort
         }
     }
 
@@ -80,18 +104,29 @@ final class AuthService {
         var name: String?
         var target: ServerTarget
         var email: String?
-        var id: String { "\(target.host):\(target.effectiveAPIPort):\(target.useHTTPS)" }
+        var id: String { target.hostPortKey }
         var displayName: String {
             let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return trimmed.isEmpty ? target.host : trimmed
         }
     }
 
+    enum SaveServerResult: Equatable {
+        case savedOnly
+        case applied
+        case appliedAndReconnected
+        case loggedOutAndApplied
+    }
+
+    private let defaults: UserDefaults
+    private let usesSystemStores: Bool
+    private let runtimeSyncHandler: (Session?, ServerTarget, Bool) -> Void
+
     /// 当前服务器配置;持久化于 UserDefaults,默认本机调试实例。
     var serverTarget: ServerTarget {
         didSet {
             if let data = try? JSONEncoder().encode(serverTarget) {
-                UserDefaults.standard.set(data, forKey: "auth.serverTarget")
+                defaults.set(data, forKey: "auth.serverTarget")
             }
         }
     }
@@ -99,55 +134,154 @@ final class AuthService {
     /// 已保存的常用服务器(含各自最近登录邮箱),UserDefaults 持久化。
     private(set) var savedServers: [SavedServer] = []
 
+    static func deduplicatedServers(_ list: [SavedServer]) -> [SavedServer] {
+        var result: [SavedServer] = []
+        var indexByID: [String: Int] = [:]
+        for item in list {
+            let normalizedTarget = item.target.normalized()
+            guard !normalizedTarget.host.isEmpty else { continue }
+            let trimmedName = item.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanName = (trimmedName?.isEmpty == false) ? trimmedName : nil
+            let cleanEmail = item.email?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedEmail = (cleanEmail?.isEmpty == false) ? cleanEmail : nil
+            let normalizedItem = SavedServer(name: cleanName, target: normalizedTarget, email: normalizedEmail)
+            let key = normalizedItem.id
+            if let idx = indexByID[key] {
+                var kept = result[idx]
+                if kept.name == nil, let dupName = normalizedItem.name {
+                    kept.name = dupName
+                }
+                if kept.email == nil, let dupEmail = normalizedItem.email {
+                    kept.email = dupEmail
+                }
+                if kept.target.caCertPem == nil, let pem = normalizedItem.target.caCertPem {
+                    kept.target.caCertPem = pem
+                }
+                if kept.target.caFingerprintSha256 == nil, let fp = normalizedItem.target.caFingerprintSha256 {
+                    kept.target.caFingerprintSha256 = fp
+                }
+                result[idx] = kept
+            } else {
+                indexByID[key] = result.count
+                result.append(normalizedItem)
+            }
+        }
+        return Array(result.prefix(12))
+    }
+
+    func isCurrentServer(_ server: SavedServer?) -> Bool {
+        guard let server else { return false }
+        return server.target == serverTarget || server.target.matchesHostPort(serverTarget)
+    }
+
+    private func requiresReloginForActiveSession(_ session: Session, newTarget normalized: ServerTarget) -> Bool {
+        !session.matches(normalized)
+            || (normalized.useHTTPS && normalized.caCertPem == nil && serverTarget.caCertPem != nil)
+    }
+
+    func editingCurrentServerRequiresRelogin(
+        replacing old: SavedServer?,
+        newTarget: ServerTarget
+    ) -> Bool {
+        let normalized = newTarget.normalized()
+        let affectsCurrent = isCurrentServer(old) || normalized.matchesHostPort(serverTarget)
+        guard let session, affectsCurrent else { return false }
+        return requiresReloginForActiveSession(session, newTarget: normalized)
+    }
+
     func rememberServer(_ target: ServerTarget, email: String? = nil, name: String? = nil) {
+        let normalized = target.normalized()
         var list = savedServers
-        let existing = list.first(where: { $0.target == target })
+        let existing = list.first(where: { $0.id == normalized.hostPortKey || $0.target == normalized })
+        let cleanName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = (cleanName?.isEmpty == false) ? cleanName : existing?.name
         let entry = SavedServer(
-            name: name ?? existing?.name,
-            target: target,
+            name: resolvedName,
+            target: normalized,
             email: email ?? existing?.email
         )
-        list.removeAll { $0.target == target }
+        list.removeAll { $0.id == normalized.hostPortKey || $0.target == normalized }
         list.insert(entry, at: 0)
-        savedServers = Array(list.prefix(12))
+        savedServers = Self.deduplicatedServers(list)
         persistServers()
     }
 
-    func saveServer(name: String?, target: ServerTarget, replacing old: SavedServer? = nil) {
+    @discardableResult
+    func saveServer(
+        name: String?,
+        target: ServerTarget,
+        replacing old: SavedServer? = nil,
+        applyAsCurrent: Bool = false,
+        logoutOnEndpointChange: Bool = false
+    ) -> SaveServerResult {
+        let normalized = target.normalized()
+        let wasCurrent = isCurrentServer(old)
+        let matchesCurrentSlot = normalized.matchesHostPort(serverTarget)
         var list = savedServers
-        let existingEmail = old?.email ?? list.first(where: { $0.target == target })?.email
-        if let old { list.removeAll { $0.id == old.id } }
-        list.removeAll { $0.target == target }
+        let existingEmail = old?.email
+            ?? list.first(where: { $0.id == normalized.hostPortKey || $0.target == normalized })?.email
+        if let old {
+            list.removeAll { $0.id == old.id || $0 == old }
+        }
+        list.removeAll { $0.id == normalized.hostPortKey || $0.target == normalized }
         let cleanName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let entry = SavedServer(name: (cleanName?.isEmpty == false) ? cleanName : nil, target: target, email: existingEmail)
+        let entry = SavedServer(
+            name: (cleanName?.isEmpty == false) ? cleanName : nil,
+            target: normalized,
+            email: existingEmail
+        )
         list.insert(entry, at: 0)
-        savedServers = Array(list.prefix(12))
+        savedServers = Self.deduplicatedServers(list)
         persistServers()
-        if let old, old.target == serverTarget, !isLoggedIn {
-            serverTarget = target
+
+        let shouldApply = wasCurrent || matchesCurrentSlot || applyAsCurrent
+        if let session {
+            guard shouldApply else { return .savedOnly }
+            if !requiresReloginForActiveSession(session, newTarget: normalized) {
+                let targetChanged = serverTarget != normalized
+                serverTarget = normalized
+                if targetChanged && !requiresPasswordChange {
+                    runtimeSyncHandler(session, normalized, true)
+                    if usesSystemStores, (session.expiresAt ?? 0) <= Date.now.timeIntervalSince1970 + 180 {
+                        Task { await self.refreshTokens() }
+                    }
+                    return .appliedAndReconnected
+                }
+                return .applied
+            } else if logoutOnEndpointChange {
+                logout()
+                serverTarget = normalized
+                return .loggedOutAndApplied
+            }
+            return .savedOnly
+        } else {
+            guard shouldApply else { return .savedOnly }
+            serverTarget = normalized
+            return .applied
         }
     }
 
     func removeSavedServer(_ server: SavedServer) {
-        savedServers.removeAll { $0 == server }
+        savedServers.removeAll { $0.id == server.id || $0 == server }
         persistServers()
     }
 
     /// 切换到已保存服务器;若已登录且不属于该服务器则登出。
     func switchToServer(_ server: SavedServer) {
-        guard server.target != serverTarget else { return }
+        let normalized = server.target.normalized()
+        guard normalized != serverTarget else { return }
         if isLoggedIn { logout() }
-        serverTarget = server.target
+        serverTarget = normalized
     }
 
     /// 当前服务器最近登录的邮箱,用于登录页预填。
     var rememberedEmail: String? {
-        savedServers.first(where: { $0.target == serverTarget })?.email
+        savedServers.first(where: { isCurrentServer($0) })?.email
     }
 
     private func persistServers() {
         if let data = try? JSONEncoder().encode(savedServers) {
-            UserDefaults.standard.set(data, forKey: "auth.savedServers")
+            defaults.set(data, forKey: "auth.savedServers")
         }
     }
 
@@ -185,16 +319,46 @@ final class AuthService {
     /// UI 测试注入模式:无真实服务端时,以 mock 会话与 mock 设备驱动界面回归。
     static let uiTestingMock = ProcessInfo.processInfo.arguments.contains("-uiTestingMockAuth")
 
+    internal init(
+        defaults: UserDefaults,
+        initialTarget: ServerTarget = .local,
+        initialSaved: [SavedServer] = [],
+        initialSession: Session? = nil,
+        runtimeSync: @escaping (Session?, ServerTarget, Bool) -> Void = { _, _, _ in }
+    ) {
+        self.defaults = defaults
+        self.usesSystemStores = false
+        self.runtimeSyncHandler = runtimeSync
+        self.serverTarget = initialTarget.normalized()
+        self.savedServers = Self.deduplicatedServers(initialSaved)
+        self.session = initialSession
+    }
+
     private init() {
-        if let data = UserDefaults.standard.data(forKey: "auth.serverTarget"),
+        let defaults = UserDefaults.standard
+        self.defaults = defaults
+        self.usesSystemStores = true
+        self.runtimeSyncHandler = { RuntimeService.shared.sync($0, target: $1, rebuild: $2) }
+
+        if let data = defaults.data(forKey: "auth.serverTarget"),
            let saved = try? JSONDecoder().decode(ServerTarget.self, from: data) {
-            serverTarget = saved
+            serverTarget = saved.normalized()
         } else {
             serverTarget = .local
         }
-        if let data = UserDefaults.standard.data(forKey: "auth.savedServers"),
+        if let data = defaults.data(forKey: "auth.savedServers"),
            let list = try? JSONDecoder().decode([SavedServer].self, from: data) {
-            savedServers = list
+            var deduped = Self.deduplicatedServers(list)
+            var changed = deduped != list
+            if let idx = deduped.firstIndex(where: { $0.target.matchesHostPort(serverTarget) }),
+               deduped[idx].target != serverTarget {
+                deduped[idx].target = serverTarget
+                changed = true
+            }
+            savedServers = deduped
+            if changed {
+                persistServers()
+            }
         }
         if Self.uiTestingMock {
             session = Session(
@@ -214,7 +378,6 @@ final class AuthService {
             }
             return
         }
-        let defaults = UserDefaults.standard
         do {
             var data = try keychain.load()
             if data == nil, let old = defaults.data(forKey: "auth.session") {
@@ -314,7 +477,7 @@ final class AuthService {
     }
 
     func logout() {
-        if !Self.uiTestingMock, let session, session.matches(serverTarget) {
+        if usesSystemStores, !Self.uiTestingMock, let session, session.matches(serverTarget) {
             var payload = serverTarget.payload
             payload["access_token"] = session.accessToken
             payload["refresh_token"] = session.refreshToken
@@ -322,25 +485,29 @@ final class AuthService {
                 Task.detached(priority: .utility) { _ = RuntimeService.callSyncJSON(json, rc_auth_logout) }
             }
         }
-        SessionService.shared.close()
         refreshTask?.cancel()
         refreshTask = nil
         inFlightTokenRefresh?.cancel()
         inFlightTokenRefresh = nil
         refreshRequest = nil
         loadingDevices = false
-        RuntimeService.shared.logout()
-        AppLockStore.shared.resetOnLogout()
-        TerminalUnlockKeychainStore.clearAll()
+        if usesSystemStores {
+            SessionService.shared.close()
+            RuntimeService.shared.logout()
+            AppLockStore.shared.resetOnLogout()
+            TerminalUnlockKeychainStore.clearAll()
+        }
         session = nil
         devices = []
         previews.removeAll()
         devicesUiError = nil
-        UserDefaults.standard.removeObject(forKey: "auth.session")
-        do {
-            try keychain.remove()
-        } catch {
-            devicesUiError = RCUiErrorCodec.fromError(error, fallbackCode: RCErrorCodes.platformIosKeychainError)
+        if usesSystemStores {
+            defaults.removeObject(forKey: "auth.session")
+            do {
+                try keychain.remove()
+            } catch {
+                devicesUiError = RCUiErrorCodec.fromError(error, fallbackCode: RCErrorCodes.platformIosKeychainError)
+            }
         }
     }
 
@@ -548,7 +715,7 @@ final class AuthService {
                 return .failure(.structured(CoreClient.resolveUiError(code: RCErrorCodes.pkiCaFingerprintMismatch)))
             }
             target.caCertPem = pem
-            if let fp = bundle["fingerprint_sha256"] as? String, !fp.isEmpty {
+            if let fp = Self.extractCAFingerprint(from: bundle) {
                 target.caFingerprintSha256 = fp
             }
         }
@@ -557,6 +724,16 @@ final class AuthService {
             target.caFingerprintSha256 = leafFp
         }
         return .success((target, latency))
+    }
+
+    nonisolated static func extractCAFingerprint(from bundle: [String: Any]) -> String? {
+        for key in ["ca_fingerprint_sha256", "fingerprint_sha256"] {
+            if let fp = (bundle[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !fp.isEmpty {
+                return fp
+            }
+        }
+        return nil
     }
 
     /// 修改密码;成功后用新令牌更新会话，若处于首次强制改密态则自动解锁并拉起运行时与设备列表。

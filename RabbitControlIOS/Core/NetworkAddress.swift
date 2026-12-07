@@ -2,9 +2,20 @@ import Foundation
 import Network
 
 nonisolated enum NetworkAddress {
+    static func normalizedHost(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("["), trimmed.hasSuffix("]"), trimmed.count > 2 {
+            let inner = String(trimmed.dropFirst().dropLast())
+            if IPv6Address(inner) != nil {
+                return inner
+            }
+        }
+        return trimmed
+    }
+
     static func hostPort(_ host: String, port: UInt16) -> String {
-        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.contains(":") && !trimmed.hasPrefix("[") ? "[\(trimmed)]:\(port)" : "\(trimmed):\(port)"
+        let normalized = normalizedHost(host)
+        return normalized.contains(":") ? "[\(normalized)]:\(port)" : "\(normalized):\(port)"
     }
 
     static func ipv6Prefix64(_ address: String) -> String? {

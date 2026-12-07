@@ -74,6 +74,13 @@ final class PortMapStore {
         persist()
     }
 
+    func removeAllRules(for deviceID: String) {
+        let key = Self.normalizeDeviceKey(deviceID)
+        guard !key.isEmpty else { return }
+        savedRules.removeAll { $0.deviceKey == key }
+        persist()
+    }
+
     /// 会话握手成功后按目标设备自动恢复已持久化的本地端口转发规则。
     func restorePersistedRulesIfNeeded(sessionID: UInt64, deviceID: String?) {
         guard let deviceID else { return }

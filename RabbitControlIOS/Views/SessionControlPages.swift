@@ -86,7 +86,24 @@ struct SessionQualityPage: View {
                 QualityPresetGrid(selection: prefs.qualityPreset) { preset in
                     session.selectQualityPreset(preset)
                 }
+                .disabled(!canControl)
+                .opacity(canControl ? 1 : 0.55)
                 .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12))
+
+                if canControl && prefs.qualityPreset == .custom {
+                    Stepper(
+                        "自定义码率：\(Double(prefs.customBitrateBps) / 1_000_000, specifier: "%.0f") Mbps",
+                        value: $prefs.customBitrateBps,
+                        in: 1_000_000...150_000_000,
+                        step: 1_000_000
+                    )
+                    .monospacedDigit()
+                    .onChange(of: prefs.customBitrateBps) { _, newValue in
+                        if canControl && prefs.qualityPreset == .custom {
+                            session.setBitrate(newValue)
+                        }
+                    }
+                }
             } header: {
                 Text("画质档位")
             } footer: {

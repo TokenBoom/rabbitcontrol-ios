@@ -239,6 +239,26 @@ struct BaselineParityTests {
 
         reloaded.removeRule(deviceID: "604928235", localPort: 15432)
         #expect(reloaded.rules(for: "604928235").isEmpty)
+
+        reloaded.upsertRule(
+            deviceID: "604 928 235",
+            name: "Redis",
+            localPort: 16379,
+            targetAddr: "127.0.0.1",
+            targetPort: 6379,
+            enabled: true
+        )
+        reloaded.upsertRule(
+            deviceID: "123 456 789",
+            name: "Keep",
+            localPort: 18080,
+            targetAddr: "127.0.0.1",
+            targetPort: 8080,
+            enabled: true
+        )
+        reloaded.removeAllRules(for: "604928235")
+        #expect(reloaded.rules(for: "604 928 235").isEmpty)
+        #expect(reloaded.rules(for: "123456789").count == 1)
     }
 
     @Test("VT100/ANSI 终端屏幕缓冲器支持色彩、回车覆写、清屏、OSC 标题与备用屏幕恢复")

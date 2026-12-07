@@ -341,11 +341,11 @@ struct LoginServerPill: View {
             Section {
                 ForEach(servers) { server in
                     Toggle(isOn: Binding(
-                        get: { server.target == current },
+                        get: { server.target == current || server.target.matchesHostPort(current) },
                         set: { if $0 { onSelect(server) } }
                     )) {
                         Text(server.displayName)
-                        Text(verbatim: "\(server.target.host):\(server.target.effectiveAPIPort)")
+                        Text(verbatim: server.target.displayAddress)
                     }
                 }
             } header: {

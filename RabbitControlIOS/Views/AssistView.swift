@@ -14,7 +14,8 @@ enum AssistTarget: Identifiable, Equatable {
             return
         }
         guard let separator = text.lastIndex(of: ":"),
-              let port = UInt16(text[text.index(after: separator)...]), port > 0 else { return nil }
+              let port = LoginValidation.parsePort(text[text.index(after: separator)...]) else { return nil }
+        _ = port
         let host = String(text[..<separator])
         guard IPv4Address(host) != nil || (host.hasPrefix("[") && host.hasSuffix("]") && IPv6Address(String(host.dropFirst().dropLast())) != nil) else { return nil }
         self = .direct(text)
@@ -65,7 +66,7 @@ enum AssistTarget: Identifiable, Equatable {
                 guard IPv4Address(host) != nil else { return false }
                 let portSlice = text[text.index(after: sep)...]
                 if !portSlice.isEmpty {
-                    guard let port = UInt16(portSlice), port > 0 else { return false }
+                    guard LoginValidation.parsePort(portSlice) != nil else { return false }
                 }
             }
         }
@@ -257,7 +258,6 @@ struct AssistView: View {
         .onChange(of: input) {
             if trimmedInput.isEmpty { targetTouched = false }
         }
-        .animation(.snappy(duration: 0.2), value: focus != nil)
     }
 
     @ViewBuilder

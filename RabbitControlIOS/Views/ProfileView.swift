@@ -94,11 +94,11 @@ enum ProfileRoute: String, CaseIterable, Identifiable, Hashable {
 
 extension AuthService {
     var currentServerName: String {
-        if let name = savedServers.first(where: { $0.target == serverTarget })?.name?
+        if let name = savedServers.first(where: { isCurrentServer($0) })?.name?
             .trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             return name
         }
-        if serverTarget == .local { return "本机调试服务" }
+        if serverTarget.matchesHostPort(.local) { return "本机调试服务" }
         return serverTarget.host.isEmpty ? "未配置" : serverTarget.host
     }
 }

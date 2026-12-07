@@ -255,17 +255,23 @@ struct AddMappingSheet: View {
     }
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var host: String { targetAddress.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var host: String { NetworkAddress.normalizedHost(targetAddress) }
+    private var parsedLocalPort: UInt16? {
+        LoginValidation.parsePort(localPort.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    private var parsedTargetPort: UInt16? {
+        LoginValidation.parsePort(targetPort.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
     private var validation: String? {
         if !(1...64).contains(trimmedName.count) { return "请输入 1–64 个字符的规则名称。" }
-        if (UInt16(localPort) ?? 0) == 0 { return "本地端口须为 1–65535。" }
-        if host.isEmpty || host.contains(where: { $0.isWhitespace || "/?#@".contains($0) }) { return "请输入目标主机，不含协议或路径。" }
-        if (UInt16(targetPort) ?? 0) == 0 { return "目标端口须为 1–65535。" }
+        if parsedLocalPort == nil { return "本地端口须为 1–65535。" }
+        if host.isEmpty || !LoginValidation.isValidHost(host) { return "请输入目标主机或 IP，不含协议、端口或路径。" }
+        if parsedTargetPort == nil { return "目标端口须为 1–65535。" }
         return nil
     }
 
     private func save() {
-        guard validation == nil, let local = UInt16(localPort), let remote = UInt16(targetPort) else { return }
+        guard validation == nil, let local = parsedLocalPort, let remote = parsedTargetPort else { return }
         error = onSave(PortMapping(name: trimmedName, localPort: local, targetAddress: host, targetPort: remote))
         if error == nil { dismiss() }
     }

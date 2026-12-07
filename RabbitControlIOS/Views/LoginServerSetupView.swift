@@ -497,8 +497,7 @@ struct LoginServerSetupView: View {
 
     private func useServer(_ verification: Verification) {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        auth.saveServer(name: cleanName.isEmpty ? nil : cleanName, target: verification.target)
-        auth.serverTarget = verification.target
+        auth.saveServer(name: cleanName.isEmpty ? nil : cleanName, target: verification.target, applyAsCurrent: true)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         onConnected()
     }

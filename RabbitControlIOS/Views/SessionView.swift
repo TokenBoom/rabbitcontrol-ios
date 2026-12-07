@@ -10,6 +10,8 @@ struct SessionView: View {
     var initialTool: DeviceDetailView.QuickTool? = nil
     /// 从纯工具无头模式原地热升级进入桌面时复用现有已连接会话，不断链重连。
     var adoptExistingSession = false
+    /// 从独立工具视图短暂打开内嵌桌面时，退出仅暂停视频流并回到工具视图，不断开底层会话。
+    var keepSessionOnExit = false
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -253,7 +255,7 @@ struct SessionView: View {
             Button("结束会话", role: .destructive, action: endSessionAndDismiss)
             Button("取消", role: .cancel) {}
         } message: {
-            Text(prefs.lockRemoteOnDisconnect ? "结束后将自动锁定「\(device.name)」的屏幕。" : "将断开与「\(device.name)」的连接。")
+            Text(prefs.lockRemoteOnDisconnect && !session.effectiveWatchOnly ? "结束后将自动锁定「\(device.name)」的屏幕。" : "将断开与「\(device.name)」的连接。")
         }
         .sheet(isPresented: controlSheetBinding) {
             SessionControlHub(
@@ -499,6 +501,15 @@ struct SessionView: View {
     }
 
     private func requestExit() {
+        if keepSessionOnExit {
+            showControlHub = false
+            cancelAutoReconnect()
+            if session.isConnected {
+                session.setMediaPaused(true)
+            }
+            dismiss()
+            return
+        }
         if session.isConnected {
             confirmExit = true
         } else {
@@ -510,7 +521,13 @@ struct SessionView: View {
     private func endSessionAndDismiss() {
         showControlHub = false
         cancelAutoReconnect()
-        session.endUserSession()
+        if keepSessionOnExit {
+            if session.isConnected {
+                session.setMediaPaused(true)
+            }
+        } else {
+            session.endUserSession()
+        }
         dismiss()
     }
 
@@ -523,8 +540,13 @@ struct SessionView: View {
     }
 
     private func setKeyboard(visible: Bool, typing: Bool) {
+        if !visible || !typing {
+            keyboardTyping = false
+        }
         withAnimation(.snappy(duration: 0.22)) { keyboardBarExpanded = visible }
-        keyboardTyping = visible && typing
+        if visible && typing {
+            keyboardTyping = true
+        }
     }
 
     /// 四指轻点画面或外接键盘 ⌃⌥⌘C：显示 / 收起顶部工具条。

@@ -26,16 +26,23 @@ struct ProxySettingsView: View {
         _password = State(initialValue: current.password)
     }
 
+    private var normalizedHost: String {
+        NetworkAddress.normalizedHost(host)
+    }
+
+    private var parsedPort: UInt16? {
+        LoginValidation.parsePort(portText.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     private var manualValidationMessage: String? {
         guard mode == .manual else { return nil }
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedHost.isEmpty {
+        if normalizedHost.isEmpty {
             return "请输入代理服务器主机名或 IP。"
         }
-        if trimmedHost.contains(where: { $0.isWhitespace || "/?#@".contains($0) }) {
-            return "代理主机只填域名或 IP，不含协议前缀或路径。"
+        if !LoginValidation.isValidHost(normalizedHost) {
+            return "代理主机只填域名或 IP，不含协议前缀、端口或路径。"
         }
-        guard let port = UInt16(portText), port > 0 else {
+        guard parsedPort != nil else {
             return "代理端口须为 1–65535 的整数。"
         }
         if !password.isEmpty && username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -164,6 +171,8 @@ struct ProxySettingsView: View {
         .onChange(of: proxyProtocol) { uiError = nil }
         .onChange(of: host) { uiError = nil }
         .onChange(of: portText) { uiError = nil }
+        .onChange(of: username) { uiError = nil }
+        .onChange(of: password) { uiError = nil }
     }
 
     private func modeDetail(_ mode: ProxyConfigStore.Mode) -> String {
@@ -176,11 +185,11 @@ struct ProxySettingsView: View {
 
     private func save() {
         guard canSave else { return }
-        let resolvedPort = UInt16(portText) ?? 7890
+        let resolvedPort = parsedPort ?? 7890
         let draft = ProxyConfigStore.Config(
             mode: mode,
             proxyProtocol: proxyProtocol,
-            host: host.trimmingCharacters(in: .whitespacesAndNewlines),
+            host: normalizedHost,
             port: resolvedPort,
             username: username.trimmingCharacters(in: .whitespacesAndNewlines),
             password: password

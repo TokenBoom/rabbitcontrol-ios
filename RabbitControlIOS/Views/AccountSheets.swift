@@ -197,11 +197,19 @@ struct ServerConfigSheet: View {
         case failed(String)
     }
 
-    /// 保证当前正在使用的服务器也出现在列表顶部,便于管理与编辑。
+    /// 保证当前正在使用的服务器也出现在列表顶部,便于管理与编辑,并去重避免重复项。
     private var allServers: [AuthService.SavedServer] {
-        var list = auth.savedServers
-        if !list.contains(where: { $0.target == auth.serverTarget }) {
-            list.insert(AuthService.SavedServer(name: nil, target: auth.serverTarget, email: auth.session?.email), at: 0)
+        var list = AuthService.deduplicatedServers(auth.savedServers)
+        if let idx = list.firstIndex(where: { auth.isCurrentServer($0) }) {
+            list[idx].target = auth.serverTarget
+            if list[idx].email == nil {
+                list[idx].email = auth.session?.email
+            }
+        } else {
+            list.insert(
+                AuthService.SavedServer(name: nil, target: auth.serverTarget, email: auth.session?.email),
+                at: 0
+            )
         }
         return list
     }
@@ -395,7 +403,7 @@ struct ServerConfigSheet: View {
     }
 
     private func serverRow(_ server: AuthService.SavedServer) -> some View {
-        let isCurrent = server.target == auth.serverTarget
+        let isCurrent = auth.isCurrentServer(server)
         return HStack(spacing: 10) {
             Button {
                 selectServer(server)
@@ -458,12 +466,16 @@ struct ServerConfigSheet: View {
     }
 
     private var currentEntry: AuthService.SavedServer {
-        allServers.first(where: { $0.target == auth.serverTarget })
-            ?? AuthService.SavedServer(name: nil, target: auth.serverTarget, email: auth.session?.email)
+        let match = auth.savedServers.first(where: { auth.isCurrentServer($0) })
+        return AuthService.SavedServer(
+            name: match?.name,
+            target: auth.serverTarget,
+            email: match?.email ?? auth.session?.email
+        )
     }
 
     private func selectServer(_ server: AuthService.SavedServer) {
-        guard server.target != auth.serverTarget else { return }
+        guard !auth.isCurrentServer(server) else { return }
         if auth.isLoggedIn {
             pendingSwitch = server
         } else {
@@ -504,16 +516,18 @@ private struct ServerEditorSheet: View {
     @State private var switchImmediately: Bool
     @State private var probeStatus: ProbeOutcome?
     @State private var isProbing = false
+    @State private var pendingReloginTarget: AuthService.ServerTarget?
     private var auth: AuthService { .shared }
 
     private struct ProbeOutcome: Equatable {
         var success: Bool
         var message: String
+        var signature: String
     }
 
     init(existing: AuthService.SavedServer?) {
         self.existing = existing
-        var target = existing?.target ?? AuthService.ServerTarget(host: "", useHTTPS: true)
+        var target = (existing?.target ?? AuthService.ServerTarget(host: "", useHTTPS: true)).normalized()
         if existing == nil {
             target.apiPort = 21118
             target.signalPort = 21116
@@ -527,20 +541,43 @@ private struct ServerEditorSheet: View {
         _switchImmediately = State(initialValue: existing == nil && !AuthService.shared.isLoggedIn)
     }
 
+    private var normalizedHost: String {
+        NetworkAddress.normalizedHost(draft.host)
+    }
+
+    private var parsedAPIPort: UInt16? {
+        LoginValidation.parsePort(port.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private var parsedSignalPort: UInt16? {
+        LoginValidation.parsePort(signalPort.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private var parsedRelayPort: UInt16? {
+        LoginValidation.parsePort(relayPort.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private var currentProbeSignature: String {
+        "\(normalizedHost.lowercased())|\(draft.useHTTPS)|\(parsedAPIPort.map(String.init) ?? "")"
+    }
+
+    private var activeProbeStatus: ProbeOutcome? {
+        probeStatus?.signature == currentProbeSignature ? probeStatus : nil
+    }
+
     private var validation: String? {
-        let host = draft.host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if host.isEmpty { return "请输入主机名或 IP。" }
-        if host.contains(where: { $0.isWhitespace || "/?#@".contains($0) }) {
-            return "只填主机名或 IP，不含协议或路径。"
+        if normalizedHost.isEmpty { return "请输入主机名或 IP。" }
+        if !LoginValidation.isValidHost(normalizedHost) {
+            return "只填域名或 IP 地址，不含协议、端口或路径。"
         }
-        guard (UInt16(port) ?? 0) > 0 else { return "API 端口必须是 1–65535 的整数。" }
-        guard (UInt16(signalPort) ?? 0) > 0 else { return "信令端口必须是 1–65535 的整数。" }
-        guard (UInt16(relayPort) ?? 0) > 0 else { return "中继端口必须是 1–65535 的整数。" }
+        guard parsedAPIPort != nil else { return "API 端口必须是 1–65535 的整数。" }
+        guard parsedSignalPort != nil else { return "信令端口必须是 1–65535 的整数。" }
+        guard parsedRelayPort != nil else { return "中继端口必须是 1–65535 的整数。" }
         return nil
     }
     private var valid: Bool { validation == nil }
     private var showsValidation: Bool {
-        !draft.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || port.isEmpty || signalPort.isEmpty || relayPort.isEmpty
+        !normalizedHost.isEmpty || port.isEmpty || signalPort.isEmpty || relayPort.isEmpty
     }
 
     var body: some View {
@@ -577,7 +614,7 @@ private struct ServerEditorSheet: View {
                     }
                     .disabled(!valid || isProbing)
                     .accessibilityIdentifier("server.editor.testConnection")
-                    if let probeStatus {
+                    if let probeStatus = activeProbeStatus {
                         HStack(alignment: .top, spacing: 8) {
                             RabbitIcon(probeStatus.success ? .checkmark : .warning, size: 14)
                                 .padding(.top, 1)
@@ -602,7 +639,11 @@ private struct ServerEditorSheet: View {
                 } header: {
                     Text("传输与端口")
                 } footer: {
-                    Text("默认端口适用于标准部署；主机与端口分开填写，测试连接不会保存修改。")
+                    if auth.isLoggedIn && auth.isCurrentServer(existing) {
+                        Text("修改信令或中继端口保存后立即重连生效；修改 HTTPS 或 API 端口后需要重新登录。")
+                    } else {
+                        Text("默认端口适用于标准部署；主机与端口分开填写，测试连接不会保存修改。")
+                    }
                 }
 
                 if draft.caCertPem != nil || draft.caFingerprintSha256 != nil {
@@ -639,12 +680,54 @@ private struct ServerEditorSheet: View {
             .navigationTitle(existing == nil ? "添加服务器" : "编辑服务器")
             .navigationBarTitleDisplayMode(.inline)
             .scrollDismissesKeyboard(.interactively)
-            .animation(.snappy(duration: 0.22), value: probeStatus)
-            .onChange(of: draft.useHTTPS) { probeStatus = nil }
-            .onChange(of: draft.host) { probeStatus = nil; draft.caCertPem = nil; draft.caFingerprintSha256 = nil }
-            .onChange(of: port) { draft.apiPort = UInt16(port); draft.caCertPem = nil; draft.caFingerprintSha256 = nil; probeStatus = nil }
-            .onChange(of: signalPort) { draft.signalPort = UInt16(signalPort) }
-            .onChange(of: relayPort) { draft.relayPort = UInt16(relayPort) }
+            .animation(.snappy(duration: 0.22), value: activeProbeStatus)
+            .onChange(of: draft.host) { oldHost, newHost in
+                let oldNorm = NetworkAddress.normalizedHost(oldHost).lowercased()
+                let newNorm = NetworkAddress.normalizedHost(newHost).lowercased()
+                if oldNorm != newNorm {
+                    draft.caCertPem = nil
+                    draft.caFingerprintSha256 = nil
+                }
+            }
+            .onChange(of: port) { oldPort, newPort in
+                let oldParsed = LoginValidation.parsePort(oldPort.trimmingCharacters(in: .whitespacesAndNewlines))
+                let newParsed = LoginValidation.parsePort(newPort.trimmingCharacters(in: .whitespacesAndNewlines))
+                draft.apiPort = newParsed
+                if oldParsed != newParsed {
+                    draft.caCertPem = nil
+                    draft.caFingerprintSha256 = nil
+                }
+            }
+            .onChange(of: signalPort) { _, newValue in
+                draft.signalPort = LoginValidation.parsePort(newValue.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            .onChange(of: relayPort) { _, newValue in
+                draft.relayPort = LoginValidation.parsePort(newValue.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            .confirmationDialog(
+                "应用新的传输与端口配置？",
+                isPresented: Binding(get: { pendingReloginTarget != nil }, set: { if !$0 { pendingReloginTarget = nil } }),
+                titleVisibility: .visible
+            ) {
+                if let target = pendingReloginTarget {
+                    Button("保存并退出重新登录", role: .destructive) {
+                        auth.saveServer(
+                            name: name,
+                            target: target,
+                            replacing: existing,
+                            applyAsCurrent: true,
+                            logoutOnEndpointChange: true
+                        )
+                        pendingReloginTarget = nil
+                        ToastCenter.shared.show("已更新服务器配置，请重新登录")
+                        dismiss()
+                    }
+                    .accessibilityIdentifier("server.editor.confirmRelogin")
+                }
+                Button("取消", role: .cancel) { pendingReloginTarget = nil }
+            } message: {
+                Text("修改服务器地址、HTTPS 协议、API 端口或清除 HTTPS 固定证书后，需要退出当前账号并重新登录。")
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
@@ -652,14 +735,22 @@ private struct ServerEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        var finalTarget = draft
-                        finalTarget.host = finalTarget.host.trimmingCharacters(in: .whitespacesAndNewlines)
-                        finalTarget.apiPort = UInt16(port)
-                        finalTarget.signalPort = UInt16(signalPort)
-                        finalTarget.relayPort = UInt16(relayPort)
-                        auth.saveServer(name: name, target: finalTarget, replacing: existing)
-                        if switchImmediately && !auth.isLoggedIn {
-                            auth.serverTarget = finalTarget
+                        let finalTarget = buildFinalTarget()
+                        if auth.editingCurrentServerRequiresRelogin(replacing: existing, newTarget: finalTarget) {
+                            pendingReloginTarget = finalTarget
+                            return
+                        }
+                        let outcome = auth.saveServer(
+                            name: name,
+                            target: finalTarget,
+                            replacing: existing,
+                            applyAsCurrent: switchImmediately && !auth.isLoggedIn
+                        )
+                        switch outcome {
+                        case .appliedAndReconnected:
+                            ToastCenter.shared.show("已更新传输与端口，正在重连信令")
+                        default:
+                            ToastCenter.shared.show("服务器配置已保存")
                         }
                         dismiss()
                     }
@@ -668,6 +759,15 @@ private struct ServerEditorSheet: View {
                 }
             }
         }
+    }
+
+    private func buildFinalTarget() -> AuthService.ServerTarget {
+        var target = draft
+        target.host = normalizedHost
+        target.apiPort = parsedAPIPort
+        target.signalPort = parsedSignalPort
+        target.relayPort = parsedRelayPort
+        return target.normalized()
     }
 
     private func portRow(_ title: String, text: Binding<String>, prompt: String, id: String) -> some View {
@@ -683,11 +783,7 @@ private struct ServerEditorSheet: View {
     private func probe() {
         isProbing = true
         probeStatus = nil
-        var target = draft
-        target.host = target.host.trimmingCharacters(in: .whitespacesAndNewlines)
-        target.apiPort = UInt16(port)
-        target.signalPort = UInt16(signalPort)
-        target.relayPort = UInt16(relayPort)
+        let target = buildFinalTarget()
         Task {
             switch await auth.probeServer(target) {
             case .success(let result):
@@ -695,10 +791,20 @@ private struct ServerEditorSheet: View {
                 updated.signalPort = target.signalPort
                 updated.relayPort = target.relayPort
                 draft = updated
+                let upgradedTag = (!target.useHTTPS && updated.useHTTPS) ? "（已自动升级 HTTPS）" : ""
                 let regTag = auth.isRegistrationAllowed(for: updated) ? "" : " · 已关闭注册"
-                probeStatus = ProbeOutcome(success: true, message: "连接成功 · \(result.latency) ms\(regTag)")
+                let sig = "\(updated.normalizedHost)|\(updated.useHTTPS)|\(updated.effectiveAPIPort)"
+                probeStatus = ProbeOutcome(
+                    success: true,
+                    message: "连接成功 · \(result.latency) ms\(upgradedTag)\(regTag)",
+                    signature: sig
+                )
             case .failure(let error):
-                probeStatus = ProbeOutcome(success: false, message: error.localizedDescription)
+                probeStatus = ProbeOutcome(
+                    success: false,
+                    message: error.localizedDescription,
+                    signature: currentProbeSignature
+                )
             }
             isProbing = false
         }

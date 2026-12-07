@@ -209,6 +209,8 @@ struct DeviceDetailView: View {
                     defer { saving = false }
                     do {
                         try await AuthService.shared.removeDevice(deviceID: device.id)
+                        TerminalUnlockKeychainStore.clearPassword(for: device.id)
+                        PortMapStore.shared.removeAllRules(for: device.id)
                         if let onDeviceRemoved {
                             onDeviceRemoved()
                         } else {
@@ -965,6 +967,8 @@ struct StandaloneToolSessionView: View {
             // 从内嵌桌面退回工具视图时，自动发 SetMediaPaused(true) 停视频保工具存活（§7.0）
             if session.isConnected {
                 session.setMediaPaused(true)
+            } else if session.state == .idle && connectionError == nil {
+                dismiss()
             }
         }) {
             SessionView(
@@ -972,7 +976,8 @@ struct StandaloneToolSessionView: View {
                 mode: .control,
                 directAddr: directAddr,
                 connectionPassword: retryPassword.isEmpty ? initialPassword : retryPassword,
-                adoptExistingSession: true
+                adoptExistingSession: true,
+                keepSessionOnExit: true
             )
         }
         .task(id: attempt) {

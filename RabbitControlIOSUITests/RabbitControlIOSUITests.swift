@@ -651,4 +651,42 @@ final class RabbitControlIOSUITests: XCTestCase {
         XCTAssertGreaterThan(windowFrame.width, windowFrame.height, "iPad 物理竖屏持握时应用窗口应强制维持横屏宽高比")
         capture("ipad-08-devices-forced-landscape", app: app)
     }
+
+    @MainActor func testEditingCurrentServerPortsUpdatesImmediatelyWithoutDuplicates() {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiTestingMockAuth", "-auth.savedServers", "", "-auth.serverTarget", ""]
+        app.launch()
+
+        let profileTab = app.buttons["tab.我的"]
+        XCTAssertTrue(profileTab.waitForExistence(timeout: 5))
+        profileTab.tap()
+
+        tapRow("profile.服务器设置", in: app)
+        let editCurrent = app.buttons["server.editCurrent"]
+        XCTAssertTrue(editCurrent.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["全部服务器（1）"].waitForExistence(timeout: 5))
+        editCurrent.tap()
+
+        let signalField = app.textFields["server.editor.signalPort"]
+        XCTAssertTrue(signalField.waitForExistence(timeout: 5))
+        replaceText(in: signalField, with: "31116")
+
+        let relayField = app.textFields["server.editor.relayPort"]
+        XCTAssertTrue(relayField.waitForExistence(timeout: 5))
+        replaceText(in: relayField, with: "31117")
+
+        app.buttons["server.editor.save"].tap()
+
+        XCTAssertTrue(app.staticTexts["信令 :31116 · 中继 :31117"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["全部服务器（1）"].exists)
+    }
+
+    @MainActor private func replaceText(in field: XCUIElement, with text: String) {
+        field.tap()
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        let current = (field.value as? String) ?? ""
+        let deletes = String(repeating: XCUIKeyboardKey.delete.rawValue, count: max(current.count, 8))
+        field.typeText(deletes + text)
+    }
 }
