@@ -862,10 +862,10 @@ final class SessionService {
             setPlaybackActive(false)
             ToolService.shared.stop(clearSessionID: nil)
             pollTask?.cancel()
+            clearClipboard()
         }
-        if clipboardEnabled {
-            if !isConnected { clearClipboard() }
-            else if effectiveWatchOnly { setClipboardEnabled(false) }
+        if clipboardEnabled, isConnected {
+            if effectiveWatchOnly { setClipboardEnabled(false) }
             else if let ptr = rc_apple_clipboard_take() {
                 defer { rc_string_free(ptr) }
                 receivedText = try? JSONDecoder().decode(String.self, from: Data(String(cString: ptr).utf8))
@@ -2100,7 +2100,8 @@ final class SessionService {
 
     func setClipboardEnabled(_ enabled: Bool) {
         guard isConnected, !enabled || !effectiveWatchOnly else { return }
-        clearClipboard()
+        // 会话内切换不得调用底层重置，否则会移除当前会话注册的剪贴板槽位
+        receivedText = nil
         clipboardEnabled = enabled
         sendCommand(["type": "set_clipboard_enabled", "enabled": enabled])
     }
