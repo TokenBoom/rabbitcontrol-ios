@@ -150,7 +150,7 @@ final class RabbitControlIOSUITests: XCTestCase {
         XCTAssertFalse(probe.isEnabled)
         capture("login-server-setup", app: app)
         address.tap()
-        address.typeText("bad host")
+        address.typeText("bad/host")
         XCTAssertFalse(probe.isEnabled)
         app.buttons["login.server.clearAddress"].tap()
         address.typeText("https://rc.example.com:8443/")
